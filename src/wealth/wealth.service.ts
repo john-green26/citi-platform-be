@@ -1,8 +1,22 @@
-import { BadRequestException, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import bcrypt from 'bcryptjs';
+import { isEmail } from 'class-validator';
 import { Model } from 'mongoose';
-import { getStorageMode } from '../database/database.module';
-import { isPasswordAcceptable } from './rules';
+import {
+  buildAllocation,
+  buildPerformance,
+  cashMask,
+  productByKey,
+  roundMoney,
+  summarise,
+  todayStamp,
+} from './figures';
+import { isPasswordAcceptable, checkPassword } from './rules';
 import {
   Account,
   AccountDocumentRecord,
@@ -11,84 +25,73 @@ import {
   Notification,
   Transaction,
 } from './schemas';
-import {
-  ACCOUNT_ID,
-  allocationSeed,
-  bankingSeed,
-  documentSeed,
-  fundedAccount,
-  investmentSeed,
-  notificationSeed,
-  performanceSeed,
-  transactionSeed,
-} from './seed-data';
 
-const TITLES = ['Mr', 'Ms', 'Mrs', 'Dr'];
-const COUNTRIES = ['United Kingdom', 'United Arab Emirates', 'India'];
+const TITLES = ['Mr', 'Mrs', 'Ms', 'Mx', 'Dr'];
+const COUNTRIES = [
+  'United Kingdom',
+  'United Arab Emirates',
+  'India',
+  'United States',
+  'Ireland',
+];
 const CURRENCIES = ['GBP · British pound', 'EUR · Euro', 'USD · US dollar'];
 
-function formatToday(): string {
-  return new Intl.DateTimeFormat('en-GB', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-    timeZone: 'UTC',
-  }).format(new Date());
-}
-
 @Injectable()
-export class WealthService implements OnModuleInit {
+export class WealthService {
   constructor(
     @InjectModel(Account.name) private readonly accounts: Model<Account>,
     @InjectModel(Banking.name) private readonly banking: Model<Banking>,
-    @InjectModel(Investment.name) private readonly investments: Model<Investment>,
-    @InjectModel(Transaction.name) private readonly transactions: Model<Transaction>,
+    @InjectModel(Investment.name)
+    private readonly investments: Model<Investment>,
+    @InjectModel(Transaction.name)
+    private readonly transactions: Model<Transaction>,
     @InjectModel(AccountDocumentRecord.name)
     private readonly documents: Model<AccountDocumentRecord>,
-    @InjectModel(Notification.name) private readonly notifications: Model<Notification>,
+    @InjectModel(Notification.name)
+    private readonly notifications: Model<Notification>,
   ) {}
 
-  async onModuleInit(): Promise<void> {
-    if ((await this.accounts.countDocuments()) > 0) return;
-    await this.accounts.create(fundedAccount);
-    await this.banking.create(bankingSeed);
-    await this.investments.insertMany(investmentSeed);
-    await this.transactions.insertMany(transactionSeed);
-    await this.documents.insertMany(documentSeed);
-    await this.notifications.insertMany(notificationSeed);
-  }
-
   health() {
-    return { ok: true, storage: getStorageMode(), product: 'Citi Prime Brokerage' };
+    return { ok: true, storage: 'mongodb', product: 'Citi Prime Brokerage' };
   }
 
-  private async account() {
-    const record = await this.accounts.findOne({ accountId: ACCOUNT_ID }).lean();
-    if (!record) throw new NotFoundException('Account not found');
-    return record;
+  async bootstrap(accountId: string) {
+    const [
+      account,
+      banking,
+      portfolio,
+      transactions,
+      documents,
+      notifications,
+    ] = await Promise.all([
+      this.getAccount(accountId),
+      this.getBanking(accountId),
+      this.portfolio(accountId),
+      this.listTransactions(accountId),
+      this.listDocuments(accountId),
+      this.listNotifications(accountId),
+    ]);
+    return {
+      session: { signedIn: true, passwordUpdated: account.passwordUpdated },
+      account,
+      banking,
+      portfolio,
+      transactions,
+      documents,
+      notifications,
+    };
   }
 
-  async session() {
-    const account = await this.account();
-    return { signedIn: account.signedIn, passwordUpdated: account.passwordUpdated };
+  async getAccount(accountId: string) {
+    const account = await this.account(accountId);
+    const investments = await this.investments
+      .find({ accountId })
+      .select('currentValue profit')
+      .lean();
+    return this.presentAccount(account, investments);
   }
 
-  async logout() {
-    await this.accounts.updateOne({ accountId: ACCOUNT_ID }, { signedIn: false });
-    return { signedIn: false };
-  }
-
-  async resume() {
-    await this.accounts.updateOne({ accountId: ACCOUNT_ID }, { signedIn: true });
-    return { signedIn: true };
-  }
-
-  async getAccount() {
-    const account = await this.account();
-    return this.presentAccount(account);
-  }
-
-  async updateAccount(input: Partial<Account>) {
+  async updateAccount(accountId: string, input: Partial<Account>) {
     const patch: Record<string, string> = {};
     const fields = [
       'title',
@@ -106,7 +109,10 @@ export class WealthService implements OnModuleInit {
     ] as const;
     for (const field of fields) {
       const value = input[field];
-      if (typeof value === 'string' && value.trim()) patch[field] = value.trim();
+      if (typeof value === 'string') patch[field] = value.trim();
+    }
+    if ('firstName' in patch && !patch.firstName) {
+      throw new BadRequestException('Enter a first name.');
     }
     if (patch.title && !TITLES.includes(patch.title)) {
       throw new BadRequestException('Choose a title from the list.');
@@ -114,157 +120,279 @@ export class WealthService implements OnModuleInit {
     if (patch.country && !COUNTRIES.includes(patch.country)) {
       throw new BadRequestException('Choose a country from the list.');
     }
-    await this.accounts.updateOne({ accountId: ACCOUNT_ID }, patch);
+    if (patch.email) {
+      patch.email = patch.email.toLowerCase();
+      if (!isEmail(patch.email))
+        throw new BadRequestException('Enter a valid email address.');
+      const taken = await this.accounts
+        .findOne({ email: patch.email, accountId: { $ne: accountId } })
+        .lean();
+      if (taken)
+        throw new BadRequestException(
+          'An account with that email already exists.',
+        );
+    }
+    await this.accounts.updateOne({ accountId }, patch);
     return {
       status: 'Updated',
       reference: 'Profile updated',
-      account: await this.getAccount(),
+      account: await this.getAccount(accountId),
     };
   }
 
-  async getBanking() {
-    const record = await this.banking.findOne({ accountId: ACCOUNT_ID }).lean();
+  async getBanking(accountId: string) {
+    const record = await this.banking.findOne({ accountId }).lean();
     if (!record) throw new NotFoundException('Banking details not found');
     return this.presentBanking(record);
   }
 
-  async updateBanking(input: Partial<Banking>) {
+  async updateBanking(accountId: string, input: Partial<Banking>) {
     const patch: Record<string, string> = {};
-    for (const field of ['bankName', 'accountHolder', 'accountNumberMasked', 'sortCodeMasked', 'currency'] as const) {
+    for (const field of [
+      'bankName',
+      'accountHolder',
+      'accountNumberMasked',
+      'sortCodeMasked',
+      'currency',
+    ] as const) {
       const value = input[field];
-      if (typeof value === 'string' && value.trim()) patch[field] = value.trim();
+      if (typeof value === 'string') patch[field] = value.trim();
     }
     if (patch.currency && !CURRENCIES.includes(patch.currency)) {
-      throw new BadRequestException('Choose an account currency from the list.');
+      throw new BadRequestException(
+        'Choose an account currency from the list.',
+      );
     }
-    await this.banking.updateOne({ accountId: ACCOUNT_ID }, patch);
+    await this.banking.updateOne({ accountId }, patch);
     return {
       status: 'Updated',
       reference: 'Bank account updated',
-      banking: await this.getBanking(),
+      banking: await this.getBanking(accountId),
     };
   }
 
-  async portfolio(scenario: string) {
-    if (scenario === 'empty') return this.emptyPortfolio();
-    const account = await this.account();
-    const investments = await this.investments.find().lean();
+  async portfolio(accountId: string) {
+    const account = await this.account(accountId);
+    const investments = await this.investments.find({ accountId }).lean();
+    const summary = summarise(account.availableCash, investments);
+    const history = await this.transactions
+      .find({ accountId })
+      .select('sortKey balanceAfter')
+      .lean();
+    const mask = cashMask(account.accountId);
     return {
-      summary: this.summary(account),
-      investments: investments.map((item) => this.presentInvestment(item)),
-      allocation: allocationSeed,
-      performance: performanceSeed,
+      summary,
+      investments: investments.map((item) =>
+        this.presentInvestment(item, summary.currentBalance),
+      ),
+      allocation: buildAllocation(account.availableCash, investments),
+      performance: buildPerformance(history),
       cashAccount: {
-        label: 'Cash account · GBP · •••• 1052',
-        mask: '•••• 1052',
-        availableCash: account.availableCash,
+        label: `Cash account · GBP · ${mask}`,
+        mask,
+        availableCash: summary.availableCash,
       },
     };
   }
 
-  async listTransactions(scope?: string) {
-    const query =
-      scope === 'recent'
-        ? { recent: true }
-        : scope === 'deposits'
-          ? { deposit: true }
-          : scope === 'funding'
-            ? { funding: true }
-            : {};
-    const rows = await this.transactions.find(query).sort({ sortKey: -1, title: 1 }).lean();
+  async listTransactions(accountId: string, scope?: string) {
+    const query: Record<string, unknown> = { accountId };
+    if (scope === 'recent') query.recent = true;
+    if (scope === 'deposits') query.deposit = true;
+    if (scope === 'funding') query.funding = true;
+    const rows = await this.transactions
+      .find(query)
+      .sort({ sortKey: -1, createdAt: -1 })
+      .lean();
     return rows.map((row) => this.presentTransaction(row));
   }
 
-  async getTransaction(reference: string) {
-    const row = await this.transactions.findOne({ reference }).lean();
+  async getTransaction(accountId: string, reference: string) {
+    const row = await this.transactions
+      .findOne({ accountId, reference })
+      .lean();
     if (!row) throw new NotFoundException('Transaction not found');
     return this.presentTransaction(row);
   }
 
-  async createDeposit(amount: number) {
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw new BadRequestException('Enter an amount greater than zero.');
-    }
-    const account = await this.account();
-    const reference = `DEP-${account.nextDepositRef}`;
-    await this.accounts.updateOne({ accountId: ACCOUNT_ID }, { $inc: { nextDepositRef: 1 } });
+  async createDeposit(accountId: string, amount: number) {
+    const value = this.parseAmount(amount);
+    const previous = await this.accounts.findOneAndUpdate(
+      { accountId },
+      { $inc: { availableCash: value, nextDepositRef: 1 } },
+      { returnDocument: 'before' },
+    );
+    if (!previous) throw new NotFoundException('Account not found');
+    const reference = `DEP-${previous.nextDepositRef}`;
+    const balanceAfter = await this.totalBalance(accountId);
+    const stamp = todayStamp();
+    const mask = cashMask(accountId);
     const created = await this.transactions.create({
+      accountId,
       reference,
-      title: 'Deposit request',
-      account: 'Cash account',
+      title: 'Deposit',
+      account: `Cash · ${mask}`,
       investment: 'Cash account',
-      dateLabel: formatToday(),
-      sortKey: new Date().toISOString().slice(0, 10),
-      status: 'Awaiting review',
-      amount,
+      dateLabel: stamp.dateLabel,
+      sortKey: stamp.sortKey,
+      status: 'Completed',
+      amount: value,
+      balanceAfter,
       method: 'Bank transfer',
       icon: 'bank',
       recent: true,
-      deposit: false,
+      deposit: true,
       funding: true,
     });
+    await this.notifications.create({
+      accountId,
+      key: `deposit-${reference}`,
+      title: 'Deposit completed',
+      body: `${this.pounds(value)} has been added to your available cash.`,
+      read: false,
+      href: '/funding',
+    });
+    const fresh = await this.account(accountId);
     return {
-      status: 'Awaiting review',
+      status: 'Completed',
       reference,
-      amount,
+      amount: value,
       method: 'Bank transfer',
-      account: 'Cash · •••• 1052',
-      cashAfter: account.availableCash + amount,
+      account: `Cash · ${mask}`,
+      cashAfter: fresh.availableCash,
       transaction: this.presentTransaction(created.toObject()),
     };
   }
 
-  async createWithdrawal(amount: number) {
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw new BadRequestException('Enter an amount greater than zero.');
-    }
-    const account = await this.account();
-    if (amount > account.availableCash) {
+  async createWithdrawal(accountId: string, amount: number) {
+    const value = this.parseAmount(amount);
+    const previous = await this.accounts.findOneAndUpdate(
+      { accountId, availableCash: { $gte: value } },
+      { $inc: { availableCash: -value, nextWithdrawalRef: 1 } },
+      { returnDocument: 'before' },
+    );
+    if (!previous) {
+      const account = await this.account(accountId);
       throw new BadRequestException({
         code: 'INSUFFICIENT_CASH',
-        message: `You have £${account.availableCash.toLocaleString('en-GB', { minimumFractionDigits: 2 })} available. Choose a lower amount or use your full balance.`,
+        message: `You have ${this.pounds(account.availableCash)} available. Choose a lower amount or use your full balance.`,
         availableCash: account.availableCash,
       });
     }
-    const reference = `WDR-${account.nextWithdrawalRef}`;
-    await this.accounts.updateOne({ accountId: ACCOUNT_ID }, { $inc: { nextWithdrawalRef: 1 } });
-    const banking = await this.getBanking();
+    const reference = `WDR-${previous.nextWithdrawalRef}`;
+    const banking = await this.getBanking(accountId);
+    const destination = banking.accountNumberMasked
+      ? `Linked bank · ${banking.accountNumberMasked}`
+      : 'Linked bank account';
+    const balanceAfter = await this.totalBalance(accountId);
+    const stamp = todayStamp();
+    const mask = cashMask(accountId);
     const created = await this.transactions.create({
+      accountId,
       reference,
-      title: 'Withdrawal request',
-      account: 'Cash account',
+      title: 'Withdrawal',
+      account: `Cash · ${mask}`,
       investment: 'Cash account',
-      dateLabel: formatToday(),
-      sortKey: new Date().toISOString().slice(0, 10),
-      status: 'Awaiting review',
-      amount: -amount,
-      method: `Bank account ${banking.accountNumberMasked}`,
+      dateLabel: stamp.dateLabel,
+      sortKey: stamp.sortKey,
+      status: 'Completed',
+      amount: -value,
+      balanceAfter,
+      method: destination,
       icon: 'up',
       recent: true,
       deposit: false,
       funding: true,
     });
     await this.notifications.create({
+      accountId,
       key: `withdrawal-${reference}`,
-      title: 'Withdrawal in review',
-      body: 'Your account manager is reviewing your request.',
+      title: 'Withdrawal completed',
+      body: `${this.pounds(value)} has been taken from your available cash.`,
       read: false,
       href: '/funding',
     });
+    const fresh = await this.account(accountId);
     return {
-      status: 'Awaiting review',
+      status: 'Completed',
       reference,
-      amount,
-      method: `Bank account ${banking.accountNumberMasked}`,
-      account: 'Cash · •••• 1052',
-      destination: `Linked bank · ${banking.accountNumberMasked}`,
-      cashAfter: account.availableCash - amount,
+      amount: value,
+      method: destination,
+      account: `Cash · ${mask}`,
+      destination,
+      cashAfter: fresh.availableCash,
       transaction: this.presentTransaction(created.toObject()),
     };
   }
 
-  async listDocuments() {
-    const rows = await this.documents.find().lean();
+  async transfer(
+    accountId: string,
+    key: string,
+    amount: number,
+    direction: 'in' | 'out',
+  ) {
+    const product = productByKey(key);
+    if (!product) throw new NotFoundException('Account not found');
+    const value = this.parseAmount(amount);
+    const investment = await this.investments
+      .findOne({ accountId, key })
+      .lean();
+    if (!investment) throw new NotFoundException('Account not found');
+
+    if (direction === 'in') {
+      const debited = await this.accounts.findOneAndUpdate(
+        { accountId, availableCash: { $gte: value } },
+        { $inc: { availableCash: -value, nextTransferRef: 1 } },
+        { returnDocument: 'before' },
+      );
+      if (!debited) {
+        const account = await this.account(accountId);
+        throw new BadRequestException({
+          code: 'INSUFFICIENT_CASH',
+          message: `You have ${this.pounds(account.availableCash)} available. Choose a lower amount.`,
+          availableCash: account.availableCash,
+        });
+      }
+      await this.investments.updateOne(
+        { accountId, key },
+        { $inc: { invested: value, currentValue: value } },
+      );
+      return this.recordTransfer(
+        accountId,
+        debited.nextTransferRef,
+        product.name,
+        -value,
+        `Transfer to ${product.name}`,
+      );
+    }
+
+    const moved = await this.investments.findOneAndUpdate(
+      { accountId, key, currentValue: { $gte: value } },
+      { $inc: { invested: -value, currentValue: -value } },
+      { returnDocument: 'before' },
+    );
+    if (!moved) {
+      throw new BadRequestException(
+        'That amount is above the balance recorded on this account.',
+      );
+    }
+    const debited = await this.accounts.findOneAndUpdate(
+      { accountId },
+      { $inc: { availableCash: value, nextTransferRef: 1 } },
+      { returnDocument: 'before' },
+    );
+    if (!debited) throw new NotFoundException('Account not found');
+    return this.recordTransfer(
+      accountId,
+      debited.nextTransferRef,
+      product.name,
+      value,
+      `Transfer from ${product.name}`,
+    );
+  }
+
+  async listDocuments(accountId: string) {
+    const rows = await this.documents.find({ accountId }).lean();
     return rows.map((row) => ({
       slug: row.slug,
       title: row.title,
@@ -273,28 +401,37 @@ export class WealthService implements OnModuleInit {
     }));
   }
 
-  async getDocument(slug: string) {
-    const row = await this.documents.findOne({ slug }).lean();
+  async getDocument(accountId: string, slug: string) {
+    const row = await this.documents.findOne({ accountId, slug }).lean();
     if (!row) throw new NotFoundException('Document not found');
-    const account = await this.account();
+    const account = await this.account(accountId);
+    const investments = await this.investments.find({ accountId }).lean();
+    const summary = summarise(account.availableCash, investments);
+    const presented = this.presentAccount(account, investments);
     return {
       slug: row.slug,
-      eyebrow: 'SAMPLE DOCUMENT',
+      eyebrow: 'ACCOUNT DOCUMENT',
       title: row.title,
       period: row.period,
       holderLabel: 'Account holder',
-      holder: row.holder,
+      holder: presented.displayName,
       membershipLabel: 'Membership',
-      membership: row.membership,
-      currentBalance: account.currentBalance,
-      activelyInvested: account.activelyInvested,
-      growthToDate: account.growthToDate,
-      disclaimer: 'Illustrative preview only; this is not an account statement.',
+      membership: `${account.membership} account`,
+      currentBalance: summary.currentBalance,
+      activelyInvested: summary.activelyInvested,
+      growthToDate: summary.growthToDate,
+      disclaimer:
+        'Prepared from the balances recorded on your account. These are your own records, not live market prices.',
+      category: row.category,
+      subtitle: row.subtitle,
     };
   }
 
-  async listNotifications() {
-    const rows = await this.notifications.find().sort({ read: 1 }).lean();
+  async listNotifications(accountId: string) {
+    const rows = await this.notifications
+      .find({ accountId })
+      .sort({ read: 1, createdAt: -1 })
+      .lean();
     const unread = rows.filter((row) => !row.read).length;
     return {
       unread,
@@ -309,52 +446,117 @@ export class WealthService implements OnModuleInit {
     };
   }
 
-  async markNotificationsRead() {
-    await this.notifications.updateMany({}, { read: true });
-    return this.listNotifications();
+  async markNotificationsRead(accountId: string) {
+    await this.notifications.updateMany({ accountId }, { read: true });
+    return this.listNotifications(accountId);
   }
 
-  async setPassword(password: string, confirm: string) {
-    if (!isPasswordAcceptable({
-      length: password.length >= 8,
-      upper: /[A-Z]/.test(password),
-      lower: /[a-z]/.test(password),
-      numberOrSymbol: /[0-9]|[^A-Za-z0-9]/.test(password),
-      matches: password === confirm,
-    })) {
-      throw new BadRequestException('Your password should include 8+ characters, an uppercase letter, a lowercase letter, and a number or symbol.');
+  async setPassword(accountId: string, password: string, confirm: string) {
+    if (password.length > 72) {
+      throw new BadRequestException(
+        'Use a password of 72 characters or fewer.',
+      );
     }
-    await this.accounts.updateOne({ accountId: ACCOUNT_ID }, { passwordUpdated: true });
+    if (!isPasswordAcceptable(checkPassword(password, confirm))) {
+      throw new BadRequestException(
+        'Your password should include 8+ characters, an uppercase letter, a lowercase letter, and a number or symbol.',
+      );
+    }
+    const passwordHash = await bcrypt.hash(password, 12);
+    await this.accounts.updateOne(
+      { accountId },
+      { passwordHash, passwordUpdated: true },
+    );
+    return { status: 'Updated', reference: 'Security updated' };
+  }
+
+  private async recordTransfer(
+    accountId: string,
+    sequence: number,
+    investmentName: string,
+    signedAmount: number,
+    title: string,
+  ) {
+    const reference = `TRF-${sequence}`;
+    const balanceAfter = await this.totalBalance(accountId);
+    const stamp = todayStamp();
+    const mask = cashMask(accountId);
+    const created = await this.transactions.create({
+      accountId,
+      reference,
+      title,
+      account: `Cash · ${mask}`,
+      investment: investmentName,
+      dateLabel: stamp.dateLabel,
+      sortKey: stamp.sortKey,
+      status: 'Completed',
+      amount: signedAmount,
+      balanceAfter,
+      method: 'Cash transfer',
+      icon: 'chart',
+      recent: true,
+      deposit: false,
+      funding: true,
+    });
+    const fresh = await this.account(accountId);
     return {
-      status: 'Updated',
-      reference: 'Security updated',
-      stored: false,
-      note: 'Design concept · No credentials are collected',
+      status: 'Completed',
+      reference,
+      amount: Math.abs(signedAmount),
+      method: 'Cash transfer',
+      account: `Cash · ${mask}`,
+      cashAfter: fresh.availableCash,
+      transaction: this.presentTransaction(created.toObject()),
     };
   }
 
-  async bootstrap(scenario = 'funded') {
-    const [session, account, banking, portfolio, transactions, documents, notifications] = await Promise.all([
-      this.session(),
-      this.getAccount(),
-      this.getBanking(),
-      this.portfolio(scenario),
-      scenario === 'empty' ? Promise.resolve([]) : this.listTransactions(),
-      this.listDocuments(),
-      this.listNotifications(),
-    ]);
-    return { session, account, banking, portfolio, transactions, documents, notifications };
+  private async totalBalance(accountId: string): Promise<number> {
+    const account = await this.account(accountId);
+    const investments = await this.investments
+      .find({ accountId })
+      .select('currentValue profit')
+      .lean();
+    return summarise(account.availableCash, investments).currentBalance;
   }
 
-  private presentAccount(account: Account) {
+  private async account(accountId: string) {
+    const record = await this.accounts.findOne({ accountId }).lean();
+    if (!record) throw new NotFoundException('Account not found');
+    return record;
+  }
+
+  private parseAmount(amount: number): number {
+    const value = roundMoney(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new BadRequestException('Enter an amount greater than zero.');
+    }
+    return value;
+  }
+
+  private pounds(amount: number): string {
+    return `£${amount.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  private presentAccount(
+    account: Account & { passwordUpdated?: boolean },
+    investments: { currentValue: number; profit: number }[],
+  ) {
+    const displayName = [account.title, account.firstName, account.lastName]
+      .filter(Boolean)
+      .join(' ');
+    const shortName = [account.firstName, account.lastName]
+      .filter(Boolean)
+      .join(' ');
+    const initials =
+      `${account.firstName.charAt(0)}${account.lastName.charAt(0)}`.toUpperCase();
     return {
       accountId: account.accountId,
       title: account.title,
       firstName: account.firstName,
       lastName: account.lastName,
-      displayName: `${account.title} ${account.firstName} ${account.lastName}`,
-      shortName: `${account.firstName} ${account.lastName}`,
-      initials: `${account.firstName.charAt(0)}${account.lastName.charAt(0)}`,
+      displayName,
+      shortName,
+      initials,
       email: account.email,
       homePhone: account.homePhone,
       mobilePhone: account.mobilePhone,
@@ -368,7 +570,8 @@ export class WealthService implements OnModuleInit {
       accountType: account.accountType,
       baseCurrency: account.baseCurrency,
       status: account.status,
-      summary: this.summary(account),
+      summary: summarise(account.availableCash, investments),
+      passwordUpdated: Boolean(account.passwordUpdated),
       titles: TITLES,
       countries: COUNTRIES,
       currencies: CURRENCIES,
@@ -386,35 +589,26 @@ export class WealthService implements OnModuleInit {
     };
   }
 
-  private summary(account: Account) {
-    return {
-      currentBalance: account.currentBalance,
-      activelyInvested: account.activelyInvested,
-      growthToDate: account.growthToDate,
-      projectedReturns: account.projectedReturns,
-      availableCash: account.availableCash,
-    };
-  }
-
-  private presentInvestment(item: Investment) {
+  private presentInvestment(item: Investment, portfolioTotal: number) {
+    const short =
+      item.key === 'trading'
+        ? 'Trading'
+        : item.key === 'bonds'
+          ? 'Bonds'
+          : 'Term deposit';
     return {
       key: item.key,
       name: item.name,
       category: item.category,
       mask: item.mask,
-      label: `${item.name.replace(' account', '').replace(' investments', '')} · ${item.mask}`.replace('Term deposit account', 'Term deposit'),
-      accountLabel:
-        item.key === 'trading'
-          ? `Trading · ${item.mask}`
-          : item.key === 'bonds'
-            ? `Bonds · ${item.mask}`
-            : `Term deposit · ${item.mask}`,
+      label: `${short} · ${item.mask}`,
+      accountLabel: `${short} · ${item.mask}`,
       invested: item.invested,
       currentValue: item.currentValue,
-      weight: item.weight,
+      weight:
+        portfolioTotal > 0 ? (item.currentValue / portfolioTotal) * 100 : 0,
       profit: item.profit,
       profitLabel: item.profitLabel,
-      illustrative: item.illustrative,
       status: item.status,
     };
   }
@@ -433,35 +627,6 @@ export class WealthService implements OnModuleInit {
       recent: row.recent,
       deposit: row.deposit,
       funding: row.funding,
-    };
-  }
-
-  private emptyPortfolio() {
-    return {
-      summary: {
-        currentBalance: 0,
-        activelyInvested: 0,
-        growthToDate: 0,
-        projectedReturns: 0,
-        availableCash: 0,
-      },
-      investments: investmentSeed.map((item) =>
-        this.presentInvestment({
-          ...item,
-          invested: 0,
-          currentValue: 0,
-          profit: 0,
-          illustrative: 0,
-          weight: 0,
-        } as Investment),
-      ),
-      allocation: [],
-      performance: { '1M': [], '6M': [], YTD: [] },
-      cashAccount: {
-        label: 'Cash account · GBP · •••• 1052',
-        mask: '•••• 1052',
-        availableCash: 0,
-      },
     };
   }
 }

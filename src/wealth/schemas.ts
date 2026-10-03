@@ -6,40 +6,43 @@ export class Account {
   @Prop({ required: true, unique: true })
   accountId!: string;
 
-  @Prop({ required: true })
+  @Prop({ required: true, unique: true })
+  email!: string;
+
+  @Prop({ required: true, select: false })
+  passwordHash!: string;
+
+  @Prop({ default: '' })
   title!: string;
 
   @Prop({ required: true })
   firstName!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   lastName!: string;
 
-  @Prop({ required: true })
-  email!: string;
-
-  @Prop({ required: true })
+  @Prop({ default: '' })
   homePhone!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   mobilePhone!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '+44' })
   countryCode!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   houseNumber!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   street!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   town!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   postcode!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   country!: string;
 
   @Prop({ required: true })
@@ -54,25 +57,10 @@ export class Account {
   @Prop({ required: true })
   status!: string;
 
-  @Prop({ required: true })
-  currentBalance!: number;
-
-  @Prop({ required: true })
-  activelyInvested!: number;
-
-  @Prop({ required: true })
-  growthToDate!: number;
-
-  @Prop({ required: true })
-  projectedReturns!: number;
-
-  @Prop({ required: true })
+  @Prop({ required: true, default: 0 })
   availableCash!: number;
 
-  @Prop({ required: true })
-  signedIn!: boolean;
-
-  @Prop({ required: true })
+  @Prop({ required: true, default: false })
   passwordUpdated!: boolean;
 
   @Prop({ required: true, default: 1001 })
@@ -80,26 +68,45 @@ export class Account {
 
   @Prop({ required: true, default: 1001 })
   nextWithdrawalRef!: number;
+
+  @Prop({ required: true, default: 1001 })
+  nextTransferRef!: number;
 }
 
 export type AccountDocument = HydratedDocument<Account>;
 export const AccountSchema = SchemaFactory.createForClass(Account);
 
-@Schema({ collection: 'banking' })
-export class Banking {
-  @Prop({ required: true })
+@Schema({ collection: 'sessions' })
+export class Session {
+  @Prop({ required: true, unique: true })
+  token!: string;
+
+  @Prop({ required: true, index: true })
   accountId!: string;
 
   @Prop({ required: true })
+  expiresAt!: Date;
+}
+
+export type SessionDocument = HydratedDocument<Session>;
+export const SessionSchema = SchemaFactory.createForClass(Session);
+SessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+@Schema({ collection: 'banking' })
+export class Banking {
+  @Prop({ required: true, unique: true })
+  accountId!: string;
+
+  @Prop({ default: '' })
   bankName!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   accountHolder!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   accountNumberMasked!: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   sortCodeMasked!: string;
 
   @Prop({ required: true })
@@ -111,6 +118,9 @@ export const BankingSchema = SchemaFactory.createForClass(Banking);
 
 @Schema({ collection: 'investments' })
 export class Investment {
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
   @Prop({ required: true })
   key!: string;
 
@@ -123,23 +133,17 @@ export class Investment {
   @Prop({ required: true })
   mask!: string;
 
-  @Prop({ required: true })
+  @Prop({ required: true, default: 0 })
   invested!: number;
 
-  @Prop({ required: true })
+  @Prop({ required: true, default: 0 })
   currentValue!: number;
 
-  @Prop({ required: true })
-  weight!: number;
-
-  @Prop({ required: true })
+  @Prop({ required: true, default: 0 })
   profit!: number;
 
   @Prop({ required: true })
   profitLabel!: string;
-
-  @Prop({ required: true })
-  illustrative!: number;
 
   @Prop({ required: true })
   status!: string;
@@ -147,10 +151,14 @@ export class Investment {
 
 export type InvestmentDocument = HydratedDocument<Investment>;
 export const InvestmentSchema = SchemaFactory.createForClass(Investment);
+InvestmentSchema.index({ accountId: 1, key: 1 }, { unique: true });
 
-@Schema({ collection: 'transactions' })
+@Schema({ collection: 'transactions', timestamps: true })
 export class Transaction {
-  @Prop({ required: true, unique: true })
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true })
   reference!: string;
 
   @Prop({ required: true })
@@ -175,6 +183,9 @@ export class Transaction {
   amount!: number;
 
   @Prop({ required: true })
+  balanceAfter!: number;
+
+  @Prop({ required: true })
   method!: string;
 
   @Prop({ required: true })
@@ -192,10 +203,14 @@ export class Transaction {
 
 export type TransactionDocument = HydratedDocument<Transaction>;
 export const TransactionSchema = SchemaFactory.createForClass(Transaction);
+TransactionSchema.index({ accountId: 1, reference: 1 }, { unique: true });
 
 @Schema({ collection: 'documents' })
 export class AccountDocumentRecord {
-  @Prop({ required: true, unique: true })
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true })
   slug!: string;
 
   @Prop({ required: true })
@@ -208,21 +223,22 @@ export class AccountDocumentRecord {
   category!: string;
 
   @Prop({ required: true })
-  holder!: string;
-
-  @Prop({ required: true })
-  membership!: string;
-
-  @Prop({ required: true })
   period!: string;
 }
 
-export type AccountDocumentRecordDocument = HydratedDocument<AccountDocumentRecord>;
-export const AccountDocumentSchema = SchemaFactory.createForClass(AccountDocumentRecord);
+export type AccountDocumentRecordDocument =
+  HydratedDocument<AccountDocumentRecord>;
+export const AccountDocumentSchema = SchemaFactory.createForClass(
+  AccountDocumentRecord,
+);
+AccountDocumentSchema.index({ accountId: 1, slug: 1 }, { unique: true });
 
-@Schema({ collection: 'notifications' })
+@Schema({ collection: 'notifications', timestamps: true })
 export class Notification {
-  @Prop({ required: true, unique: true })
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true })
   key!: string;
 
   @Prop({ required: true })
@@ -240,3 +256,4 @@ export class Notification {
 
 export type NotificationDocument = HydratedDocument<Notification>;
 export const NotificationSchema = SchemaFactory.createForClass(Notification);
+NotificationSchema.index({ accountId: 1, key: 1 }, { unique: true });

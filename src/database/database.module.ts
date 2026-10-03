@@ -1,32 +1,16 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-
-export type StorageMode = 'memory' | 'uri';
-
-let memoryServer: MongoMemoryServer | null = null;
-let storageMode: StorageMode = 'memory';
-
-export function getStorageMode(): StorageMode {
-  return storageMode;
-}
-
-async function resolveMongoUri(): Promise<string> {
-  const configured = process.env.MONGODB_URI?.trim();
-  if (configured) {
-    storageMode = 'uri';
-    return configured;
-  }
-  storageMode = 'memory';
-  memoryServer = await MongoMemoryServer.create();
-  return memoryServer.getUri('citi-wealth');
-}
+import { ensureMongo } from './mongo';
 
 @Module({
   imports: [
     MongooseModule.forRootAsync({
-      useFactory: async () => ({
-        uri: await resolveMongoUri(),
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: async (config: ConfigService) => ({
+        uri: await ensureMongo(config),
+        serverSelectionTimeoutMS: 8000,
       }),
     }),
   ],
