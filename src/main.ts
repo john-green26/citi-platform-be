@@ -1,8 +1,9 @@
-import { ValidationPipe } from '@nestjs/common';
+import { UnprocessableEntityException, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
+import { SafeExceptionFilter } from './http-exception.filter';
 
 function corsOrigins(raw: string | undefined): string[] {
   const configured =
@@ -23,11 +24,20 @@ async function bootstrap() {
     origin: corsOrigins(config.get<string>('CORS_ORIGIN')),
     credentials: true,
   });
+  app.useGlobalFilters(new SafeExceptionFilter());
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
       transform: true,
       transformOptions: { enableImplicitConversion: true },
+      exceptionFactory: (errors) => {
+        const message = errors
+          .flatMap((error) => Object.values(error.constraints ?? {}))
+          .join(' ');
+        return new UnprocessableEntityException(
+          message || 'Check the values and try again.',
+        );
+      },
     }),
   );
   const port = Number(config.get<string>('PORT') ?? 4318);

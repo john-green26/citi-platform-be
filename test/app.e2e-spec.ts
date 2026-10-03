@@ -17,9 +17,13 @@ describe('Wealth API (e2e)', () => {
   }, 120000);
 
   it('reports a healthy local store', () => {
-    return request(app.getHttpServer()).get('/api/health').expect(200).expect((response) => {
-      expect(response.body.ok).toBe(true);
-    });
+    return request(app.getHttpServer())
+      .get('/api/health')
+      .expect(200)
+      .expect((response) => {
+        const body = response.body as { ok?: boolean };
+        expect(body.ok).toBe(true);
+      });
   });
 
   afterAll(async () => {

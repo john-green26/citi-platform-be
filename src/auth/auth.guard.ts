@@ -1,6 +1,7 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -10,6 +11,7 @@ import { Request } from 'express';
 import { Model } from 'mongoose';
 import { Account, Session } from '../wealth/schemas';
 import { IS_PUBLIC_KEY } from './public.decorator';
+import { ROLES_KEY, roleOf, type Role } from './roles';
 import { readSessionCookie } from './session-cookie';
 
 @Injectable()
@@ -44,6 +46,17 @@ export class AuthGuard implements CanActivate {
     if (!account) throw new UnauthorizedException();
 
     request.user = account;
+    const required = this.reflector.getAllAndOverride<Role[] | undefined>(
+      ROLES_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    if (
+      required &&
+      required.length > 0 &&
+      !required.includes(roleOf(account))
+    ) {
+      throw new ForbiddenException('You do not have access to this action.');
+    }
     return true;
   }
 }

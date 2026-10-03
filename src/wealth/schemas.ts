@@ -57,6 +57,20 @@ export class Account {
   @Prop({ required: true })
   status!: string;
 
+  @Prop({
+    required: true,
+    default: 'CLIENT',
+    enum: ['CLIENT', 'ADMIN'],
+    index: true,
+  })
+  role!: 'CLIENT' | 'ADMIN';
+
+  @Prop({ default: '' })
+  dateOfBirth!: string;
+
+  @Prop({ default: '', index: true })
+  userId!: string;
+
   @Prop({ required: true, default: 0 })
   availableCash!: number;
 
@@ -147,6 +161,48 @@ export class Investment {
 
   @Prop({ required: true })
   status!: string;
+
+  @Prop({ default: '', index: true })
+  investmentId!: string;
+
+  @Prop({ default: '', index: true })
+  clientId!: string;
+
+  @Prop({ default: '' })
+  description!: string;
+
+  @Prop({ default: '' })
+  type!: string;
+
+  @Prop({ default: 0 })
+  units!: number;
+
+  @Prop({ default: 0 })
+  purchasePrice!: number;
+
+  @Prop({ default: 0 })
+  currentPrice!: number;
+
+  @Prop({ default: '' })
+  investmentDate!: string;
+
+  @Prop({ default: '' })
+  maturityDate!: string;
+
+  @Prop({ default: 0 })
+  expectedReturn!: number;
+
+  @Prop({ default: 0 })
+  actualReturn!: number;
+
+  @Prop({ default: 'GBP' })
+  currency!: string;
+
+  @Prop({ default: '' })
+  createdBy!: string;
+
+  @Prop({ default: '' })
+  updatedBy!: string;
 }
 
 export type InvestmentDocument = HydratedDocument<Investment>;
@@ -199,6 +255,45 @@ export class Transaction {
 
   @Prop({ required: true })
   funding!: boolean;
+
+  @Prop({ default: '', index: true })
+  transactionId!: string;
+
+  @Prop({ default: '', index: true })
+  clientId!: string;
+
+  @Prop({ default: '' })
+  type!: string;
+
+  @Prop({ default: 'GBP' })
+  currency!: string;
+
+  @Prop({ default: '' })
+  description!: string;
+
+  @Prop({ default: '' })
+  notes!: string;
+
+  @Prop({ default: '' })
+  createdBy!: string;
+
+  @Prop({ default: '' })
+  updatedBy!: string;
+
+  @Prop({ default: '', index: true })
+  relatedInvestmentId!: string;
+
+  @Prop({ default: '', index: true })
+  relatedBondId!: string;
+
+  @Prop({ default: '', index: true })
+  relatedStockId!: string;
+
+  @Prop({ default: false })
+  applied!: boolean;
+
+  @Prop({ default: 0 })
+  units!: number;
 }
 
 export type TransactionDocument = HydratedDocument<Transaction>;
@@ -257,3 +352,216 @@ export class Notification {
 export type NotificationDocument = HydratedDocument<Notification>;
 export const NotificationSchema = SchemaFactory.createForClass(Notification);
 NotificationSchema.index({ accountId: 1, key: 1 }, { unique: true });
+
+TransactionSchema.index({ status: 1, createdAt: -1 });
+TransactionSchema.index({ type: 1, createdAt: -1 });
+InvestmentSchema.index({ clientId: 1, status: 1 });
+
+@Schema({ collection: 'bonds', timestamps: true })
+export class Bond {
+  @Prop({ required: true, unique: true })
+  bondId!: string;
+
+  @Prop({ required: true })
+  name!: string;
+
+  @Prop({ required: true, unique: true })
+  code!: string;
+
+  @Prop({ default: '' })
+  issuer!: string;
+
+  @Prop({ default: '' })
+  description!: string;
+
+  @Prop({ required: true, default: 0 })
+  faceValue!: number;
+
+  @Prop({ required: true, default: 0 })
+  minimumInvestment!: number;
+
+  @Prop({ required: true, default: 0 })
+  couponRate!: number;
+
+  @Prop({ default: '' })
+  interestFrequency!: string;
+
+  @Prop({ default: '' })
+  issueDate!: string;
+
+  @Prop({ default: '' })
+  maturityDate!: string;
+
+  @Prop({ required: true, default: 'GBP' })
+  currency!: string;
+
+  @Prop({ default: '' })
+  riskLevel!: string;
+
+  @Prop({ required: true, default: 'DRAFT', index: true })
+  status!: string;
+
+  @Prop({ required: true, default: 0 })
+  totalAvailableUnits!: number;
+
+  @Prop({ required: true, default: 0 })
+  remainingUnits!: number;
+
+  @Prop({ default: '' })
+  terms!: string;
+
+  @Prop({ default: '' })
+  createdBy!: string;
+
+  @Prop({ default: '' })
+  updatedBy!: string;
+}
+
+export type BondDocument = HydratedDocument<Bond>;
+export const BondSchema = SchemaFactory.createForClass(Bond);
+BondSchema.index({ status: 1, createdAt: -1 });
+
+@Schema({ collection: 'bond_holdings', timestamps: true })
+export class BondHolding {
+  @Prop({ required: true, unique: true })
+  holdingId!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true, index: true })
+  clientId!: string;
+
+  @Prop({ required: true, index: true })
+  bondId!: string;
+
+  @Prop({ required: true, default: 0 })
+  units!: number;
+
+  @Prop({ required: true, default: 0 })
+  amount!: number;
+
+  @Prop({ required: true, default: 0 })
+  purchasePrice!: number;
+
+  @Prop({ required: true, default: 'ACTIVE' })
+  status!: string;
+
+  @Prop({ default: '' })
+  createdBy!: string;
+}
+
+export type BondHoldingDocument = HydratedDocument<BondHolding>;
+export const BondHoldingSchema = SchemaFactory.createForClass(BondHolding);
+BondHoldingSchema.index({ accountId: 1, bondId: 1 }, { unique: true });
+
+@Schema({ collection: 'stocks', timestamps: true })
+export class Stock {
+  @Prop({ required: true, unique: true })
+  stockId!: string;
+
+  @Prop({ required: true, unique: true })
+  symbol!: string;
+
+  @Prop({ required: true })
+  companyName!: string;
+
+  @Prop({ default: '' })
+  description!: string;
+
+  @Prop({ default: '' })
+  exchange!: string;
+
+  @Prop({ default: '' })
+  sector!: string;
+
+  @Prop({ required: true, default: 0 })
+  currentPrice!: number;
+
+  @Prop({ required: true, default: 'GBP' })
+  currency!: string;
+
+  @Prop({ required: true, default: 'ACTIVE', index: true })
+  status!: string;
+
+  @Prop({ required: true, default: 0 })
+  availableQuantity!: number;
+
+  @Prop({ default: '' })
+  createdBy!: string;
+
+  @Prop({ default: '' })
+  updatedBy!: string;
+}
+
+export type StockDocument = HydratedDocument<Stock>;
+export const StockSchema = SchemaFactory.createForClass(Stock);
+StockSchema.index({ status: 1, createdAt: -1 });
+
+@Schema({ collection: 'stock_holdings', timestamps: true })
+export class StockHolding {
+  @Prop({ required: true, unique: true })
+  holdingId!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true, index: true })
+  clientId!: string;
+
+  @Prop({ required: true, index: true })
+  stockId!: string;
+
+  @Prop({ required: true, default: 0 })
+  units!: number;
+
+  @Prop({ required: true, default: 0 })
+  amount!: number;
+
+  @Prop({ required: true, default: 0 })
+  purchasePrice!: number;
+
+  @Prop({ required: true, default: 'ACTIVE' })
+  status!: string;
+
+  @Prop({ default: '' })
+  createdBy!: string;
+}
+
+export type StockHoldingDocument = HydratedDocument<StockHolding>;
+export const StockHoldingSchema = SchemaFactory.createForClass(StockHolding);
+StockHoldingSchema.index({ accountId: 1, stockId: 1 }, { unique: true });
+
+@Schema({ collection: 'audit_logs', timestamps: true })
+export class AuditLog {
+  @Prop({ required: true, index: true })
+  actorId!: string;
+
+  @Prop({ required: true })
+  action!: string;
+
+  @Prop({ required: true, index: true })
+  entityType!: string;
+
+  @Prop({ required: true, index: true })
+  entityId!: string;
+
+  @Prop({ type: Object, default: null })
+  previousValue!: Record<string, unknown> | null;
+
+  @Prop({ type: Object, default: null })
+  newValue!: Record<string, unknown> | null;
+
+  @Prop({ default: '' })
+  ipAddress!: string;
+
+  @Prop({ required: true, index: true })
+  timestamp!: Date;
+
+  @Prop({ required: true })
+  description!: string;
+}
+
+export type AuditLogDocument = HydratedDocument<AuditLog>;
+export const AuditLogSchema = SchemaFactory.createForClass(AuditLog);
+AuditLogSchema.index({ entityType: 1, entityId: 1, timestamp: -1 });

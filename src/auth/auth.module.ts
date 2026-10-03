@@ -6,6 +6,8 @@ import {
   AccountDocumentRecord,
   AccountDocumentSchema,
   AccountSchema,
+  AuditLog,
+  AuditLogSchema,
   Banking,
   BankingSchema,
   Investment,
@@ -25,9 +27,11 @@ import { AuthService } from './auth.service';
       { name: Banking.name, schema: BankingSchema },
       { name: Investment.name, schema: InvestmentSchema },
       { name: AccountDocumentRecord.name, schema: AccountDocumentSchema },
+      { name: AuditLog.name, schema: AuditLogSchema },
     ]),
   ],
   controllers: [AuthController],
   providers: [AuthService, { provide: APP_GUARD, useClass: AuthGuard }],
+  exports: [AuthService],
 })
 export class AuthModule {}

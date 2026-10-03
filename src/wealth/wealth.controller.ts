@@ -10,7 +10,9 @@ import {
 import { IsIn, IsNumber, IsOptional, IsString, Min } from 'class-validator';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { Public } from '../auth/public.decorator';
+import { Roles, roleOf } from '../auth/roles';
 import { Account } from './schemas';
+import { AdminService } from './admin.service';
 import { WealthService } from './wealth.service';
 
 class ProfileDto {
@@ -26,6 +28,7 @@ class ProfileDto {
   @IsOptional() @IsString() town?: string;
   @IsOptional() @IsString() postcode?: string;
   @IsOptional() @IsString() country?: string;
+  @IsOptional() @IsString() dateOfBirth?: string;
 }
 
 class BankingDto {
@@ -58,7 +61,10 @@ class PasswordDto {
 
 @Controller()
 export class WealthController {
-  constructor(private readonly wealth: WealthService) {}
+  constructor(
+    private readonly wealth: WealthService,
+    private readonly admin: AdminService,
+  ) {}
 
   @Public()
   @Get('health')
@@ -97,7 +103,26 @@ export class WealthController {
   }
 
   @Get('transactions')
-  transactions(@CurrentUser() user: Account, @Query('scope') scope?: string) {
+  transactions(
+    @CurrentUser() user: Account,
+    @Query('scope') scope?: string,
+    @Query('clientId') clientId?: string,
+    @Query('q') q?: string,
+    @Query('status') status?: string,
+    @Query('type') type?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    if (roleOf(user) === 'ADMIN') {
+      return this.admin.listTransactions({
+        clientId,
+        q,
+        status,
+        type,
+        page,
+        limit,
+      });
+    }
     return this.wealth.listTransactions(user.accountId, scope);
   }
 
@@ -106,19 +131,24 @@ export class WealthController {
     @CurrentUser() user: Account,
     @Param('reference') reference: string,
   ) {
+    if (roleOf(user) === 'ADMIN')
+      return this.admin.getTransaction(reference, user);
     return this.wealth.getTransaction(user.accountId, reference);
   }
 
+  @Roles('ADMIN')
   @Post('funding/deposits')
   deposit(@CurrentUser() user: Account, @Body() body: AmountDto) {
     return this.wealth.createDeposit(user.accountId, body.amount);
   }
 
+  @Roles('ADMIN')
   @Post('funding/withdrawals')
   withdrawal(@CurrentUser() user: Account, @Body() body: AmountDto) {
     return this.wealth.createWithdrawal(user.accountId, body.amount);
   }
 
+  @Roles('ADMIN')
   @Post('investments/:key/transfers')
   transfer(
     @CurrentUser() user: Account,

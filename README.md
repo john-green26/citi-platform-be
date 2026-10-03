@@ -1,6 +1,6 @@
 # Citi Prime Brokerage API
 
-NestJS service for the personal wealth accounts. Each person registers with an email and password. Passwords are stored as bcrypt hashes. Portfolio, cash, and transactions belong to the signed-in account and are stored in MongoDB.
+NestJS service for the personal wealth accounts. An administrator creates each client account. Passwords are stored as bcrypt hashes. Portfolio, cash, and transactions belong to that client and are stored in MongoDB. Clients can read their own records. They cannot create or edit financial records.
 
 The web client is a separate repository: [new-platform-fe](https://github.com/rashidpkn/new-platform-fe). It expects this API on port `4318`.
 
@@ -20,6 +20,14 @@ The API listens on [http://127.0.0.1:4318/api/health](http://127.0.0.1:4318/api/
 
 `CORS_ORIGIN` is the browser origin allowed to send the session cookie. The default is `http://127.0.0.1:4317` and `http://localhost:4317`. Other origins are rejected.
 
+## First administrator
+
+Public registration is closed. `POST /auth/register` always returns 403.
+
+If the database has no account with role `ADMIN`, the API creates one from `ADMIN_EMAIL` and `ADMIN_PASSWORD` on startup. Both values live only in the local `.env`. They are never committed and never returned by the API. The password must be 8–72 characters and include an uppercase letter, a lowercase letter, and a number or symbol. If an account with that email already exists and no administrator exists yet, that account is promoted and its password is set from `ADMIN_PASSWORD`. Later restarts do not reset the administrator password.
+
+Administrators create client accounts with `POST /clients` (`name`, `email`, and an initial password). The response does not include the password or the hash. The client signs in with those credentials and can change the password under Security.
+
 ## Scripts
 
 - `npm run start:dev` — watch mode, durable MongoDB
@@ -32,11 +40,11 @@ The browser receives an httpOnly cookie named `citi_session`. Send it with `cred
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| POST | `/auth/register` | Public | `{ name, email, password }` opens an empty account |
-| POST | `/auth/login` | Public | `{ email, password }` checks the bcrypt hash |
+| POST | `/auth/register` | Public | Rejected. Registration is closed |
+| POST | `/auth/login` | Public | `{ email, password }` checks the bcrypt hash and returns `{ signedIn, role }` |
 | POST | `/auth/logout` | Public | Clears the session cookie |
 
-A new account starts with cash `0`, product accounts at `0`, and no transactions. There is no sample customer.
+A new client account starts with cash `0`, product accounts at `0`, and no transactions. There is no sample customer. Only an administrator can open one.
 
 ## API
 
@@ -51,12 +59,23 @@ All routes are under `/api`. Every route except health, register, login, and log
 | GET | `/portfolio` | Balances, the user’s product accounts, allocation, recorded history |
 | GET | `/transactions?scope=recent\|deposits\|funding` | That user’s activity |
 | GET | `/transactions/:reference` | One of that user’s transactions |
-| POST | `/funding/deposits` | `{ amount }` adds cash and stores a completed deposit |
-| POST | `/funding/withdrawals` | `{ amount }` removes cash. `INSUFFICIENT_CASH` when the amount is too high |
-| POST | `/investments/:key/transfers` | `{ amount, direction: "in" \| "out" }` moves cash to or from `trading`, `bonds`, or `deposits` |
+| POST | `/funding/deposits` | Administrator only. Clients receive 403 |
+| POST | `/funding/withdrawals` | Administrator only. Clients receive 403 |
+| POST | `/investments/:key/transfers` | Administrator only. Clients receive 403 |
+| GET, POST | `/clients` and `/clients/:id` | Administrator client list, search, and account creation |
+| GET | `/clients/:id/transactions`, `/investments`, `/bonds`, `/stocks` | That client's records |
+| GET, POST, PATCH | `/transactions` and `/transactions/:id` | Clients see only their own rows. Administrators create and update status. History is not deleted |
+| GET, POST, PATCH | `/investments` and `/investments/:id` | Clients read their own. Administrators create and update |
+| GET, POST, PATCH | `/bonds` and `/bonds/:id` | Clients see active bonds and their holdings. Administrators manage the book |
+| GET | `/bonds/:id/investors` | Administrator |
+| GET, POST, PATCH | `/stocks` and `/stocks/:id` | Clients see active stocks and their holdings. Administrators manage the book |
+| GET | `/audit-logs` | Administrator. Clients receive 403 |
+| GET | `/admin/summary`, `/admin/reports`, `/admin/settings` | Administrator dashboard figures from the database |
 | GET | `/documents` and `/documents/:slug` | Documents for this account |
 | GET | `/notifications` | This account’s updates |
 | POST | `/notifications/read` | Mark this account’s updates read |
 | POST | `/security/password` | `{ password, confirm }` replaces the stored bcrypt hash |
+
+Completed deposits, withdrawals, and the other cash types update the client balance and write an audit row in the same database transaction. Pending rows do not move cash until an administrator marks them `COMPLETED`. `REVERSED` undoes a completed row and keeps both records. Audit rows store the actor, action, entity, timestamp, and the previous and new values. Passwords and hashes are never written there or returned in JSON.
 
 Holdings are the amounts recorded on the account. The API does not supply live market prices.

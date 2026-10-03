@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import bcrypt from 'bcryptjs';
@@ -16,10 +17,13 @@ import {
   summarise,
   todayStamp,
 } from './figures';
+import { roleOf } from '../auth/roles';
+import { parseDay } from './http';
 import { isPasswordAcceptable, checkPassword } from './rules';
 import {
   Account,
   AccountDocumentRecord,
+  AuditLog,
   Banking,
   Investment,
   Notification,
@@ -49,6 +53,7 @@ export class WealthService {
     private readonly documents: Model<AccountDocumentRecord>,
     @InjectModel(Notification.name)
     private readonly notifications: Model<Notification>,
+    @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
   ) {}
 
   health() {
@@ -72,7 +77,11 @@ export class WealthService {
       this.listNotifications(accountId),
     ]);
     return {
-      session: { signedIn: true, passwordUpdated: account.passwordUpdated },
+      session: {
+        signedIn: true,
+        passwordUpdated: account.passwordUpdated,
+        role: account.role,
+      },
       account,
       banking,
       portfolio,
@@ -106,6 +115,7 @@ export class WealthService {
       'town',
       'postcode',
       'country',
+      'dateOfBirth',
     ] as const;
     for (const field of fields) {
       const value = input[field];
@@ -120,6 +130,14 @@ export class WealthService {
     if (patch.country && !COUNTRIES.includes(patch.country)) {
       throw new BadRequestException('Choose a country from the list.');
     }
+    if (patch.dateOfBirth) {
+      patch.dateOfBirth = parseDay(patch.dateOfBirth, 'a date of birth');
+      const time = Date.parse(`${patch.dateOfBirth}T00:00:00Z`);
+      const year = Number(patch.dateOfBirth.slice(0, 4));
+      if (time > Date.now() || year < 1900) {
+        throw new UnprocessableEntityException('Enter a valid date of birth.');
+      }
+    }
     if (patch.email) {
       patch.email = patch.email.toLowerCase();
       if (!isEmail(patch.email))
@@ -132,7 +150,20 @@ export class WealthService {
           'An account with that email already exists.',
         );
     }
+    const before = await this.account(accountId);
     await this.accounts.updateOne({ accountId }, patch);
+    const after = await this.account(accountId);
+    await this.audits.create({
+      actorId: accountId,
+      action: 'CLIENT_UPDATED',
+      entityType: 'CLIENT',
+      entityId: accountId,
+      previousValue: this.profileSnapshot(before),
+      newValue: this.profileSnapshot(after),
+      ipAddress: '',
+      timestamp: new Date(),
+      description: 'Updated personal details',
+    });
     return {
       status: 'Updated',
       reference: 'Profile updated',
@@ -253,6 +284,19 @@ export class WealthService {
       href: '/funding',
     });
     const fresh = await this.account(accountId);
+    await this.recordAudit(
+      accountId,
+      'TRANSACTION_CREATED',
+      reference,
+      { availableCash: previous.availableCash },
+      {
+        availableCash: fresh.availableCash,
+        amount: value,
+        type: 'DEPOSIT',
+        status: 'COMPLETED',
+      },
+      `Deposit ${reference} recorded`,
+    );
     return {
       status: 'Completed',
       reference,
@@ -313,6 +357,19 @@ export class WealthService {
       href: '/funding',
     });
     const fresh = await this.account(accountId);
+    await this.recordAudit(
+      accountId,
+      'TRANSACTION_CREATED',
+      reference,
+      { availableCash: previous.availableCash },
+      {
+        availableCash: fresh.availableCash,
+        amount: -value,
+        type: 'WITHDRAWAL',
+        status: 'COMPLETED',
+      },
+      `Withdrawal ${reference} recorded`,
+    );
     return {
       status: 'Completed',
       reference,
@@ -499,6 +556,19 @@ export class WealthService {
       funding: true,
     });
     const fresh = await this.account(accountId);
+    await this.recordAudit(
+      accountId,
+      'TRANSACTION_CREATED',
+      reference,
+      null,
+      {
+        amount: signedAmount,
+        type: 'ADJUSTMENT',
+        status: 'COMPLETED',
+        investment: investmentName,
+      },
+      `${title} ${reference}`,
+    );
     return {
       status: 'Completed',
       reference,
@@ -531,6 +601,45 @@ export class WealthService {
       throw new BadRequestException('Enter an amount greater than zero.');
     }
     return value;
+  }
+
+  private profileSnapshot(account: Account) {
+    return {
+      title: account.title,
+      firstName: account.firstName,
+      lastName: account.lastName,
+      email: account.email,
+      homePhone: account.homePhone,
+      mobilePhone: account.mobilePhone,
+      countryCode: account.countryCode,
+      houseNumber: account.houseNumber,
+      street: account.street,
+      town: account.town,
+      postcode: account.postcode,
+      country: account.country,
+      dateOfBirth: account.dateOfBirth ?? '',
+    };
+  }
+
+  private async recordAudit(
+    actorId: string,
+    action: string,
+    entityId: string,
+    previousValue: Record<string, unknown> | null,
+    newValue: Record<string, unknown> | null,
+    description: string,
+  ) {
+    await this.audits.create({
+      actorId,
+      action,
+      entityType: action.startsWith('CLIENT') ? 'CLIENT' : 'TRANSACTION',
+      entityId,
+      previousValue,
+      newValue,
+      ipAddress: '',
+      timestamp: new Date(),
+      description,
+    });
   }
 
   private pounds(amount: number): string {
@@ -570,6 +679,8 @@ export class WealthService {
       accountType: account.accountType,
       baseCurrency: account.baseCurrency,
       status: account.status,
+      role: roleOf(account),
+      dateOfBirth: account.dateOfBirth ?? '',
       summary: summarise(account.availableCash, investments),
       passwordUpdated: Boolean(account.passwordUpdated),
       titles: TITLES,
@@ -595,7 +706,9 @@ export class WealthService {
         ? 'Trading'
         : item.key === 'bonds'
           ? 'Bonds'
-          : 'Term deposit';
+          : item.key === 'deposits'
+            ? 'Term deposit'
+            : item.name;
     return {
       key: item.key,
       name: item.name,
@@ -620,7 +733,18 @@ export class WealthService {
       account: row.account,
       investment: row.investment,
       dateLabel: row.dateLabel,
-      status: row.status,
+      status:
+        row.status === 'COMPLETED'
+          ? 'Completed'
+          : row.status === 'PENDING'
+            ? 'Pending'
+            : row.status === 'FAILED'
+              ? 'Failed'
+              : row.status === 'CANCELLED'
+                ? 'Cancelled'
+                : row.status === 'REVERSED'
+                  ? 'Reversed'
+                  : row.status,
       amount: row.amount,
       method: row.method,
       icon: row.icon,
