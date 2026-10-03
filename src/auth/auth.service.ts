@@ -25,6 +25,8 @@ import { roleOf, type Role } from './roles';
 import { SESSION_TTL_MS } from './session-cookie';
 
 const BCRYPT_ROUNDS = 12;
+const DEFAULT_ADMIN_EMAIL = 'admin@platform.com';
+const DEFAULT_ADMIN_PASSWORD = 'Admin@321';
 
 export type OpenedAccount = {
   accountId: string;
@@ -68,10 +70,35 @@ export class AuthService implements OnModuleInit {
   ) {}
 
   async onModuleInit(): Promise<void> {
-    const email =
-      this.config.get<string>('ADMIN_EMAIL')?.trim().toLowerCase() ?? '';
-    const password = this.config.get<string>('ADMIN_PASSWORD') ?? '';
-    if (!email || !password) return;
+    await this.ensurePlatformAdmin(false);
+  }
+
+  /** Creates the configured administrator, or resets its role and password. */
+  async seedAdmin(): Promise<{ status: 'created' | 'reset'; email: string }> {
+    const result = await this.ensurePlatformAdmin(true);
+    return {
+      status: result.status === 'reset' ? 'reset' : 'created',
+      email: result.email,
+    };
+  }
+
+  private adminCredentials(): { email: string; password: string } {
+    const configuredEmail = this.config.get<string>('ADMIN_EMAIL')?.trim();
+    const configuredPassword = this.config.get<string>('ADMIN_PASSWORD');
+    return {
+      email: (configuredEmail || DEFAULT_ADMIN_EMAIL).toLowerCase(),
+      password:
+        configuredPassword === undefined || configuredPassword === ''
+          ? DEFAULT_ADMIN_PASSWORD
+          : configuredPassword,
+    };
+  }
+
+  private async ensurePlatformAdmin(reset: boolean): Promise<{
+    status: 'created' | 'reset' | 'unchanged';
+    email: string;
+  }> {
+    const { email, password } = this.adminCredentials();
     if (!isEmail(email)) {
       throw new Error('ADMIN_EMAIL must be a valid email address.');
     }
@@ -83,42 +110,69 @@ export class AuthService implements OnModuleInit {
     } catch {
       throw new Error('ADMIN_PASSWORD does not meet the password rules.');
     }
-    const adminExists = await this.accounts.exists({ role: 'ADMIN' });
-    if (adminExists) return;
-    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-    const existing = await this.accounts.findOne({ email }).lean();
-    if (existing) {
-      await this.accounts.updateOne(
-        { accountId: existing.accountId },
-        {
+    let existing = await this.accounts.findOne({ email }).lean();
+    if (!existing) {
+      try {
+        await this.openAccount({
+          name: 'Platform Admin',
+          email,
+          password,
           role: 'ADMIN',
-          passwordHash,
-          userId: existing.userId || existing.accountId,
-        },
-      );
-      await this.audits.create({
-        actorId: 'system',
-        action: 'ADMIN_BOOTSTRAPPED',
-        entityType: 'CLIENT',
-        entityId: existing.accountId,
-        previousValue: { role: roleOf(existing) },
-        newValue: { role: 'ADMIN', email, accountId: existing.accountId },
-        ipAddress: '',
-        timestamp: new Date(),
-        description:
-          'Bootstrapped the first administrator from the environment.',
-      });
-      return;
+          actorId: 'system',
+          ip: '',
+          action: 'ADMIN_BOOTSTRAPPED',
+        });
+        return { status: 'created', email };
+      } catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+        existing = await this.accounts.findOne({ email }).lean();
+        if (!existing) throw error;
+      }
     }
-    await this.openAccount({
-      name: 'Platform Admin',
-      email,
-      password,
-      role: 'ADMIN',
+    if (!reset) {
+      if (roleOf(existing) !== 'ADMIN') {
+        await this.accounts.updateOne(
+          { accountId: existing.accountId },
+          {
+            role: 'ADMIN',
+            userId: existing.userId || existing.accountId,
+          },
+        );
+        await this.audits.create({
+          actorId: 'system',
+          action: 'ADMIN_BOOTSTRAPPED',
+          entityType: 'CLIENT',
+          entityId: existing.accountId,
+          previousValue: { role: roleOf(existing) },
+          newValue: { role: 'ADMIN', email, accountId: existing.accountId },
+          ipAddress: '',
+          timestamp: new Date(),
+          description: 'Promoted an existing account to administrator.',
+        });
+      }
+      return { status: 'unchanged', email };
+    }
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+    await this.accounts.updateOne(
+      { accountId: existing.accountId },
+      {
+        role: 'ADMIN',
+        passwordHash,
+        userId: existing.userId || existing.accountId,
+      },
+    );
+    await this.audits.create({
       actorId: 'system',
-      ip: '',
-      action: 'ADMIN_BOOTSTRAPPED',
+      action: 'ADMIN_SEEDED',
+      entityType: 'CLIENT',
+      entityId: existing.accountId,
+      previousValue: { role: roleOf(existing) },
+      newValue: { role: 'ADMIN', email, accountId: existing.accountId },
+      ipAddress: '',
+      timestamp: new Date(),
+      description: 'Reset the administrator account from seed:admin.',
     });
+    return { status: 'reset', email };
   }
 
   createClient(input: {
@@ -254,8 +308,8 @@ export class AuthService implements OnModuleInit {
           ipAddress: input.ip,
           timestamp: new Date(),
           description:
-            input.role === 'ADMIN'
-              ? 'Bootstrapped the first administrator from the environment.'
+            input.action === 'ADMIN_BOOTSTRAPPED'
+              ? 'Seeded an administrator account.'
               : `Created client account ${accountId}`,
         });
         return opened;

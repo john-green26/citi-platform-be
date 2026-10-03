@@ -24,13 +24,14 @@ The API listens on [http://127.0.0.1:4318/api/health](http://127.0.0.1:4318/api/
 
 Public registration is closed. `POST /auth/register` always returns 403.
 
-If the database has no account with role `ADMIN`, the API creates one from `ADMIN_EMAIL` and `ADMIN_PASSWORD` on startup. Both values live only in the local `.env`. They are never committed and never returned by the API. The password must be 8–72 characters and include an uppercase letter, a lowercase letter, and a number or symbol. If an account with that email already exists and no administrator exists yet, that account is promoted and its password is set from `ADMIN_PASSWORD`. Later restarts do not reset the administrator password.
+On startup the API ensures an administrator for `ADMIN_EMAIL` (default `admin@platform.com`) using `ADMIN_PASSWORD` (default `Admin@321`). Change this password before any public deploy. The account is created even when another administrator already exists. If that email already exists, startup does not change its password; a client with that email is promoted to `ADMIN` and keeps the current password. `npm run seed:admin` creates the account, or resets it to `ADMIN` with the configured password when you run that command. The password must be 8–72 characters and include an uppercase letter, a lowercase letter, and a number or symbol. It is never logged or returned by the API.
 
 Administrators create client accounts with `POST /clients` (`name`, `email`, and an initial password). The response does not include the password or the hash. The client signs in with those credentials and can change the password under Security.
 
 ## Scripts
 
 - `npm run start:dev` — watch mode, durable MongoDB
+- `npm run seed:admin` — create the configured administrator, or reset that account’s role and password
 - `npm test` — password rules and balance calculations
 - `npm run build` — compile to `dist`
 
