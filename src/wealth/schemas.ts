@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
+import { minorUnits, MONEY_COLLECTIONS } from './money';
 
 @Schema({ collection: 'accounts' })
 export class Account {
@@ -89,6 +90,7 @@ export class Account {
 
 export type AccountDocument = HydratedDocument<Account>;
 export const AccountSchema = SchemaFactory.createForClass(Account);
+minorUnits(AccountSchema, MONEY_COLLECTIONS.accounts);
 
 @Schema({ collection: 'sessions' })
 export class Session {
@@ -100,6 +102,9 @@ export class Session {
 
   @Prop({ required: true })
   expiresAt!: Date;
+
+  @Prop()
+  revokedAt?: Date;
 }
 
 export type SessionDocument = HydratedDocument<Session>;
@@ -207,6 +212,7 @@ export class Investment {
 
 export type InvestmentDocument = HydratedDocument<Investment>;
 export const InvestmentSchema = SchemaFactory.createForClass(Investment);
+minorUnits(InvestmentSchema, MONEY_COLLECTIONS.investments);
 InvestmentSchema.index({ accountId: 1, key: 1 }, { unique: true });
 
 @Schema({ collection: 'transactions', timestamps: true })
@@ -298,7 +304,9 @@ export class Transaction {
 
 export type TransactionDocument = HydratedDocument<Transaction>;
 export const TransactionSchema = SchemaFactory.createForClass(Transaction);
+minorUnits(TransactionSchema, MONEY_COLLECTIONS.transactions);
 TransactionSchema.index({ accountId: 1, reference: 1 }, { unique: true });
+TransactionSchema.index({ reference: 1 });
 
 @Schema({ collection: 'documents' })
 export class AccountDocumentRecord {
@@ -419,6 +427,7 @@ export class Bond {
 
 export type BondDocument = HydratedDocument<Bond>;
 export const BondSchema = SchemaFactory.createForClass(Bond);
+minorUnits(BondSchema, MONEY_COLLECTIONS.bonds);
 BondSchema.index({ status: 1, createdAt: -1 });
 
 @Schema({ collection: 'bond_holdings', timestamps: true })
@@ -453,6 +462,7 @@ export class BondHolding {
 
 export type BondHoldingDocument = HydratedDocument<BondHolding>;
 export const BondHoldingSchema = SchemaFactory.createForClass(BondHolding);
+minorUnits(BondHoldingSchema, MONEY_COLLECTIONS.bond_holdings);
 BondHoldingSchema.index({ accountId: 1, bondId: 1 }, { unique: true });
 
 @Schema({ collection: 'stocks', timestamps: true })
@@ -496,6 +506,7 @@ export class Stock {
 
 export type StockDocument = HydratedDocument<Stock>;
 export const StockSchema = SchemaFactory.createForClass(Stock);
+minorUnits(StockSchema, MONEY_COLLECTIONS.stocks);
 StockSchema.index({ status: 1, createdAt: -1 });
 
 @Schema({ collection: 'stock_holdings', timestamps: true })
@@ -530,6 +541,7 @@ export class StockHolding {
 
 export type StockHoldingDocument = HydratedDocument<StockHolding>;
 export const StockHoldingSchema = SchemaFactory.createForClass(StockHolding);
+minorUnits(StockHoldingSchema, MONEY_COLLECTIONS.stock_holdings);
 StockHoldingSchema.index({ accountId: 1, stockId: 1 }, { unique: true });
 
 @Schema({ collection: 'audit_logs', timestamps: true })
@@ -565,3 +577,20 @@ export class AuditLog {
 export type AuditLogDocument = HydratedDocument<AuditLog>;
 export const AuditLogSchema = SchemaFactory.createForClass(AuditLog);
 AuditLogSchema.index({ entityType: 1, entityId: 1, timestamp: -1 });
+
+@Schema({ collection: 'rate_limits' })
+export class RateLimitCounter {
+  @Prop({ required: true, unique: true })
+  key!: string;
+
+  @Prop({ required: true })
+  count!: number;
+
+  @Prop({ required: true })
+  resetAt!: Date;
+}
+
+export type RateLimitCounterDocument = HydratedDocument<RateLimitCounter>;
+export const RateLimitCounterSchema =
+  SchemaFactory.createForClass(RateLimitCounter);
+RateLimitCounterSchema.index({ resetAt: 1 }, { expireAfterSeconds: 0 });

@@ -20,7 +20,9 @@ import {
   CreateStockDto,
   CreateTransactionDto,
   ListQueryDto,
+  SetAdminPasswordDto,
   UpdateBondDto,
+  UpdateClientDto,
   UpdateInvestmentDto,
   UpdateStockDto,
   UpdateTransactionDto,
@@ -69,6 +71,22 @@ export class AdminController {
   @Get('clients/:id')
   client(@Param('id') id: string) {
     return this.admin.getClient(id);
+  }
+
+  @Roles('ADMIN')
+  @Patch('clients/:id')
+  setClientStatus(
+    @CurrentUser() user: Account,
+    @Param('id') id: string,
+    @Body() body: UpdateClientDto,
+    @Req() request: Request,
+  ) {
+    return this.admin.setClientStatus(
+      user.accountId,
+      id,
+      body.status,
+      clientIp(request),
+    );
   }
 
   @Roles('ADMIN')
@@ -122,12 +140,18 @@ export class AdminController {
     @CurrentUser() user: Account,
     @Param('id') id: string,
     @Body() body: UpdateTransactionDto,
+    @Query('clientId') clientId: string | undefined,
     @Req() request: Request,
   ) {
     return this.admin.updateTransaction(
       user.accountId,
       id,
-      body,
+      {
+        ...body,
+        clientId:
+          body.clientId ??
+          (typeof clientId === 'string' ? clientId : undefined),
+      },
       clientIp(request),
     );
   }
@@ -135,6 +159,34 @@ export class AdminController {
   @Get('investments')
   investments(@CurrentUser() user: Account, @Query() query: ListQueryDto) {
     return this.admin.listInvestments(query, user);
+  }
+
+  @Get('investments/:id')
+  investment(@CurrentUser() user: Account, @Param('id') id: string) {
+    return this.admin.getInvestment(user, id);
+  }
+
+  @Roles('ADMIN')
+  @Get('admins')
+  administrators() {
+    return this.admin.listAdministrators();
+  }
+
+  @Roles('ADMIN')
+  @Post('admins/:id/password')
+  setAdministratorPassword(
+    @CurrentUser() user: Account,
+    @Param('id') id: string,
+    @Body() body: SetAdminPasswordDto,
+    @Req() request: Request,
+  ) {
+    return this.admin.setAdministratorPassword(
+      user.accountId,
+      id,
+      body.password,
+      body.currentPassword,
+      clientIp(request),
+    );
   }
 
   @Roles('ADMIN')

@@ -91,6 +91,11 @@ export function canTransitionStatus(from: string, to: string): boolean {
   return (TRANSACTION_NEXT[from] ?? []).includes(to);
 }
 
+/** Cash and holdings have already moved for completed rows, including older ones that never set `applied`. */
+export function isLedgerApplied(status: string, applied: boolean): boolean {
+  return applied || status === 'COMPLETED' || status === 'Completed';
+}
+
 export const BOND_STATUSES = [
   'DRAFT',
   'ACTIVE',
@@ -127,4 +132,22 @@ const STOCK_NEXT: Record<string, readonly string[]> = {
 export function canTransitionStock(from: string, to: string): boolean {
   if (from === to) return true;
   return (STOCK_NEXT[from] ?? []).includes(to);
+}
+
+export function suspensionBlockReason(input: {
+  actorId: string;
+  targetId: string;
+  targetIsAdmin: boolean;
+  targetStatus: string;
+  nextStatus: string;
+  activeAdminCount: number;
+}): string | null {
+  if (!input.targetIsAdmin || input.nextStatus === 'Active') return null;
+  if (input.actorId === input.targetId) {
+    return 'You cannot suspend your own administrator account.';
+  }
+  if (input.targetStatus === 'Active' && input.activeAdminCount <= 1) {
+    return 'The last active administrator cannot be suspended.';
+  }
+  return null;
 }

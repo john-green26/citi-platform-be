@@ -6,37 +6,47 @@ import {
   Patch,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
-import { IsIn, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import {
+  IsIn,
+  IsNumber,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Min,
+} from 'class-validator';
+import type { Request } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { Public } from '../auth/public.decorator';
 import { Roles, roleOf } from '../auth/roles';
+import { readSessionCookie } from '../auth/session-cookie';
 import { Account } from './schemas';
 import { AdminService } from './admin.service';
 import { WealthService } from './wealth.service';
 
 class ProfileDto {
-  @IsOptional() @IsString() title?: string;
-  @IsOptional() @IsString() firstName?: string;
-  @IsOptional() @IsString() lastName?: string;
-  @IsOptional() @IsString() email?: string;
-  @IsOptional() @IsString() homePhone?: string;
-  @IsOptional() @IsString() mobilePhone?: string;
-  @IsOptional() @IsString() countryCode?: string;
-  @IsOptional() @IsString() houseNumber?: string;
-  @IsOptional() @IsString() street?: string;
-  @IsOptional() @IsString() town?: string;
-  @IsOptional() @IsString() postcode?: string;
-  @IsOptional() @IsString() country?: string;
-  @IsOptional() @IsString() dateOfBirth?: string;
+  @IsOptional() @IsString() @MaxLength(20) title?: string;
+  @IsOptional() @IsString() @MaxLength(80) firstName?: string;
+  @IsOptional() @IsString() @MaxLength(80) lastName?: string;
+  @IsOptional() @IsString() @MaxLength(254) email?: string;
+  @IsOptional() @IsString() @MaxLength(40) homePhone?: string;
+  @IsOptional() @IsString() @MaxLength(40) mobilePhone?: string;
+  @IsOptional() @IsString() @MaxLength(8) countryCode?: string;
+  @IsOptional() @IsString() @MaxLength(40) houseNumber?: string;
+  @IsOptional() @IsString() @MaxLength(120) street?: string;
+  @IsOptional() @IsString() @MaxLength(80) town?: string;
+  @IsOptional() @IsString() @MaxLength(16) postcode?: string;
+  @IsOptional() @IsString() @MaxLength(80) country?: string;
+  @IsOptional() @IsString() @MaxLength(40) dateOfBirth?: string;
 }
 
 class BankingDto {
-  @IsOptional() @IsString() bankName?: string;
-  @IsOptional() @IsString() accountHolder?: string;
-  @IsOptional() @IsString() accountNumberMasked?: string;
-  @IsOptional() @IsString() sortCodeMasked?: string;
-  @IsOptional() @IsString() currency?: string;
+  @IsOptional() @IsString() @MaxLength(120) bankName?: string;
+  @IsOptional() @IsString() @MaxLength(120) accountHolder?: string;
+  @IsOptional() @IsString() @MaxLength(40) accountNumberMasked?: string;
+  @IsOptional() @IsString() @MaxLength(40) sortCodeMasked?: string;
+  @IsOptional() @IsString() @MaxLength(40) currency?: string;
 }
 
 class AmountDto {
@@ -112,6 +122,7 @@ export class WealthController {
     @Query('type') type?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('skip') skip?: string,
   ) {
     if (roleOf(user) === 'ADMIN') {
       return this.admin.listTransactions({
@@ -121,18 +132,23 @@ export class WealthController {
         type,
         page,
         limit,
+        skip,
       });
     }
-    return this.wealth.listTransactions(user.accountId, scope);
+    return this.wealth.listTransactions(user.accountId, scope, {
+      limit,
+      skip,
+    });
   }
 
   @Get('transactions/:reference')
   transaction(
     @CurrentUser() user: Account,
     @Param('reference') reference: string,
+    @Query('clientId') clientId?: string,
   ) {
     if (roleOf(user) === 'ADMIN')
-      return this.admin.getTransaction(reference, user);
+      return this.admin.getTransaction(reference, user, clientId);
     return this.wealth.getTransaction(user.accountId, reference);
   }
 
@@ -184,7 +200,16 @@ export class WealthController {
   }
 
   @Post('security/password')
-  password(@CurrentUser() user: Account, @Body() body: PasswordDto) {
-    return this.wealth.setPassword(user.accountId, body.password, body.confirm);
+  password(
+    @CurrentUser() user: Account,
+    @Body() body: PasswordDto,
+    @Req() request: Request,
+  ) {
+    return this.wealth.setPassword(
+      user.accountId,
+      body.password,
+      body.confirm,
+      readSessionCookie(request.cookies),
+    );
   }
 }

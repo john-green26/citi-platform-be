@@ -4,10 +4,10 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
+import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import bcrypt from 'bcryptjs';
 import { isEmail } from 'class-validator';
-import { Model } from 'mongoose';
+import { ClientSession, Connection, Model } from 'mongoose';
 import {
   buildAllocation,
   buildPerformance,
@@ -17,8 +17,9 @@ import {
   summarise,
   todayStamp,
 } from './figures';
+import { AuthService } from '../auth/auth.service';
 import { roleOf } from '../auth/roles';
-import { parseDay } from './http';
+import { pageWindow, parseDay } from './http';
 import { isPasswordAcceptable, checkPassword } from './rules';
 import {
   Account,
@@ -43,6 +44,8 @@ const CURRENCIES = ['GBP · British pound', 'EUR · Euro', 'USD · US dollar'];
 @Injectable()
 export class WealthService {
   constructor(
+    @InjectConnection() private readonly connection: Connection,
+    private readonly auth: AuthService,
     @InjectModel(Account.name) private readonly accounts: Model<Account>,
     @InjectModel(Banking.name) private readonly banking: Model<Banking>,
     @InjectModel(Investment.name)
@@ -151,7 +154,16 @@ export class WealthService {
         );
     }
     const before = await this.account(accountId);
-    await this.accounts.updateOne({ accountId }, patch);
+    try {
+      await this.accounts.updateOne({ accountId }, patch);
+    } catch (error) {
+      if (isDuplicateKey(error)) {
+        throw new BadRequestException(
+          'An account with that email already exists.',
+        );
+      }
+      throw error;
+    }
     const after = await this.account(accountId);
     await this.audits.create({
       actorId: accountId,
@@ -194,11 +206,36 @@ export class WealthService {
         'Choose an account currency from the list.',
       );
     }
+    const before = await this.getBanking(accountId);
     await this.banking.updateOne({ accountId }, patch);
+    const banking = await this.getBanking(accountId);
+    await this.audits.create({
+      actorId: accountId,
+      action: 'CLIENT_UPDATED',
+      entityType: 'CLIENT',
+      entityId: accountId,
+      previousValue: {
+        bankName: before.bankName,
+        accountHolder: before.accountHolder,
+        accountNumberMasked: before.accountNumberMasked,
+        sortCodeMasked: before.sortCodeMasked,
+        currency: before.currency,
+      },
+      newValue: {
+        bankName: banking.bankName,
+        accountHolder: banking.accountHolder,
+        accountNumberMasked: banking.accountNumberMasked,
+        sortCodeMasked: banking.sortCodeMasked,
+        currency: banking.currency,
+      },
+      ipAddress: '',
+      timestamp: new Date(),
+      description: 'Updated linked bank details',
+    });
     return {
       status: 'Updated',
       reference: 'Bank account updated',
-      banking: await this.getBanking(accountId),
+      banking,
     };
   }
 
@@ -226,15 +263,26 @@ export class WealthService {
     };
   }
 
-  async listTransactions(accountId: string, scope?: string) {
+  async listTransactions(
+    accountId: string,
+    scope?: string,
+    window?: { limit?: string; skip?: string },
+  ) {
     const query: Record<string, unknown> = { accountId };
     if (scope === 'recent') query.recent = true;
     if (scope === 'deposits') query.deposit = true;
     if (scope === 'funding') query.funding = true;
-    const rows = await this.transactions
+    let cursor = this.transactions
       .find(query)
-      .sort({ sortKey: -1, createdAt: -1 })
-      .lean();
+      .sort({ sortKey: -1, createdAt: -1 });
+    if (window) {
+      const frame = pageWindow(undefined, window.limit, window.skip, {
+        defaultLimit: 100,
+        maxLimit: 500,
+      });
+      cursor = cursor.skip(frame.skip).limit(frame.pageSize);
+    }
+    const rows = await cursor.lean();
     return rows.map((row) => this.presentTransaction(row));
   }
 
@@ -248,138 +296,178 @@ export class WealthService {
 
   async createDeposit(accountId: string, amount: number) {
     const value = this.parseAmount(amount);
-    const previous = await this.accounts.findOneAndUpdate(
-      { accountId },
-      { $inc: { availableCash: value, nextDepositRef: 1 } },
-      { returnDocument: 'before' },
-    );
-    if (!previous) throw new NotFoundException('Account not found');
-    const reference = `DEP-${previous.nextDepositRef}`;
-    const balanceAfter = await this.totalBalance(accountId);
-    const stamp = todayStamp();
-    const mask = cashMask(accountId);
-    const created = await this.transactions.create({
-      accountId,
-      reference,
-      title: 'Deposit',
-      account: `Cash · ${mask}`,
-      investment: 'Cash account',
-      dateLabel: stamp.dateLabel,
-      sortKey: stamp.sortKey,
-      status: 'Completed',
-      amount: value,
-      balanceAfter,
-      method: 'Bank transfer',
-      icon: 'bank',
-      recent: true,
-      deposit: true,
-      funding: true,
-    });
-    await this.notifications.create({
-      accountId,
-      key: `deposit-${reference}`,
-      title: 'Deposit completed',
-      body: `${this.pounds(value)} has been added to your available cash.`,
-      read: false,
-      href: '/funding',
-    });
-    const fresh = await this.account(accountId);
-    await this.recordAudit(
-      accountId,
-      'TRANSACTION_CREATED',
-      reference,
-      { availableCash: previous.availableCash },
-      {
-        availableCash: fresh.availableCash,
+    return this.withTransaction(async (session) => {
+      const previous = await this.accounts.findOneAndUpdate(
+        { accountId },
+        { $inc: { availableCash: value, nextDepositRef: 1 } },
+        { session, returnDocument: 'before' },
+      );
+      if (!previous) throw new NotFoundException('Account not found');
+      const reference = `DEP-${previous.nextDepositRef}`;
+      const balanceAfter = await this.totalBalance(accountId, session);
+      const stamp = todayStamp();
+      const mask = cashMask(accountId);
+      const [created] = await this.transactions.create(
+        [
+          {
+            accountId,
+            clientId: accountId,
+            reference,
+            transactionId: reference,
+            title: 'Deposit',
+            account: `Cash · ${mask}`,
+            investment: 'Cash account',
+            dateLabel: stamp.dateLabel,
+            sortKey: stamp.sortKey,
+            status: 'Completed',
+            type: 'DEPOSIT',
+            amount: value,
+            balanceAfter,
+            method: 'Bank transfer',
+            icon: 'bank',
+            recent: true,
+            deposit: true,
+            funding: true,
+            applied: true,
+            currency: 'GBP',
+            createdBy: accountId,
+          },
+        ],
+        { session },
+      );
+      await this.notifications.create(
+        [
+          {
+            accountId,
+            key: `deposit-${reference}`,
+            title: 'Deposit completed',
+            body: `${this.pounds(value)} has been added to your available cash.`,
+            read: false,
+            href: '/funding',
+          },
+        ],
+        { session },
+      );
+      const fresh = await this.account(accountId, session);
+      await this.recordAudit(
+        accountId,
+        'TRANSACTION_CREATED',
+        reference,
+        { availableCash: previous.availableCash },
+        {
+          availableCash: fresh.availableCash,
+          amount: value,
+          type: 'DEPOSIT',
+          status: 'COMPLETED',
+        },
+        `Deposit ${reference} recorded`,
+        session,
+      );
+      return {
+        status: 'Completed',
+        reference,
         amount: value,
-        type: 'DEPOSIT',
-        status: 'COMPLETED',
-      },
-      `Deposit ${reference} recorded`,
-    );
-    return {
-      status: 'Completed',
-      reference,
-      amount: value,
-      method: 'Bank transfer',
-      account: `Cash · ${mask}`,
-      cashAfter: fresh.availableCash,
-      transaction: this.presentTransaction(created.toObject()),
-    };
+        method: 'Bank transfer',
+        account: `Cash · ${mask}`,
+        cashAfter: fresh.availableCash,
+        transaction: this.presentTransaction(created.toObject()),
+      };
+    });
   }
 
   async createWithdrawal(accountId: string, amount: number) {
     const value = this.parseAmount(amount);
-    const previous = await this.accounts.findOneAndUpdate(
-      { accountId, availableCash: { $gte: value } },
-      { $inc: { availableCash: -value, nextWithdrawalRef: 1 } },
-      { returnDocument: 'before' },
-    );
-    if (!previous) {
-      const account = await this.account(accountId);
-      throw new BadRequestException({
-        code: 'INSUFFICIENT_CASH',
-        message: `You have ${this.pounds(account.availableCash)} available. Choose a lower amount or use your full balance.`,
-        availableCash: account.availableCash,
-      });
-    }
-    const reference = `WDR-${previous.nextWithdrawalRef}`;
-    const banking = await this.getBanking(accountId);
-    const destination = banking.accountNumberMasked
-      ? `Linked bank · ${banking.accountNumberMasked}`
-      : 'Linked bank account';
-    const balanceAfter = await this.totalBalance(accountId);
-    const stamp = todayStamp();
-    const mask = cashMask(accountId);
-    const created = await this.transactions.create({
-      accountId,
-      reference,
-      title: 'Withdrawal',
-      account: `Cash · ${mask}`,
-      investment: 'Cash account',
-      dateLabel: stamp.dateLabel,
-      sortKey: stamp.sortKey,
-      status: 'Completed',
-      amount: -value,
-      balanceAfter,
-      method: destination,
-      icon: 'up',
-      recent: true,
-      deposit: false,
-      funding: true,
+    return this.withTransaction(async (session) => {
+      const previous = await this.accounts.findOneAndUpdate(
+        { accountId, availableCash: { $gte: value } },
+        { $inc: { availableCash: -value, nextWithdrawalRef: 1 } },
+        { session, returnDocument: 'before' },
+      );
+      if (!previous) {
+        const account = await this.account(accountId, session);
+        throw new BadRequestException({
+          code: 'INSUFFICIENT_CASH',
+          message: `You have ${this.pounds(account.availableCash)} available. Choose a lower amount or use your full balance.`,
+          availableCash: account.availableCash,
+        });
+      }
+      const reference = `WDR-${previous.nextWithdrawalRef}`;
+      const banking = await this.banking
+        .findOne({ accountId })
+        .session(session);
+      const destination = banking?.accountNumberMasked
+        ? `Linked bank · ${banking.accountNumberMasked}`
+        : 'Linked bank account';
+      const balanceAfter = await this.totalBalance(accountId, session);
+      const stamp = todayStamp();
+      const mask = cashMask(accountId);
+      const [created] = await this.transactions.create(
+        [
+          {
+            accountId,
+            clientId: accountId,
+            reference,
+            transactionId: reference,
+            title: 'Withdrawal',
+            account: `Cash · ${mask}`,
+            investment: 'Cash account',
+            dateLabel: stamp.dateLabel,
+            sortKey: stamp.sortKey,
+            status: 'Completed',
+            type: 'WITHDRAWAL',
+            amount: -value,
+            balanceAfter,
+            method: destination,
+            icon: 'up',
+            recent: true,
+            deposit: false,
+            funding: true,
+            applied: true,
+            currency: 'GBP',
+            createdBy: accountId,
+          },
+        ],
+        { session },
+      );
+      await this.notifications.create(
+        [
+          {
+            accountId,
+            key: `withdrawal-${reference}`,
+            title: 'Withdrawal completed',
+            body: `${this.pounds(value)} has been taken from your available cash.`,
+            read: false,
+            href: '/funding',
+          },
+        ],
+        { session },
+      );
+      const fresh = await this.account(accountId, session);
+      await this.recordAudit(
+        accountId,
+        'TRANSACTION_CREATED',
+        reference,
+        { availableCash: previous.availableCash },
+        {
+          availableCash: fresh.availableCash,
+          amount: -value,
+          type: 'WITHDRAWAL',
+          status: 'COMPLETED',
+        },
+        `Withdrawal ${reference} recorded`,
+        session,
+      );
+      return {
+        status: 'Completed',
+        reference,
+        amount: value,
+        method: destination,
+        account: `Cash · ${mask}`,
+        destination,
+        cashAfter: fresh.availableCash,
+        transaction: this.presentTransaction(created.toObject()),
+      };
     });
-    await this.notifications.create({
-      accountId,
-      key: `withdrawal-${reference}`,
-      title: 'Withdrawal completed',
-      body: `${this.pounds(value)} has been taken from your available cash.`,
-      read: false,
-      href: '/funding',
-    });
-    const fresh = await this.account(accountId);
-    await this.recordAudit(
-      accountId,
-      'TRANSACTION_CREATED',
-      reference,
-      { availableCash: previous.availableCash },
-      {
-        availableCash: fresh.availableCash,
-        amount: -value,
-        type: 'WITHDRAWAL',
-        status: 'COMPLETED',
-      },
-      `Withdrawal ${reference} recorded`,
-    );
-    return {
-      status: 'Completed',
-      reference,
-      amount: value,
-      method: destination,
-      account: `Cash · ${mask}`,
-      destination,
-      cashAfter: fresh.availableCash,
-      transaction: this.presentTransaction(created.toObject()),
-    };
   }
 
   async transfer(
@@ -391,61 +479,71 @@ export class WealthService {
     const product = productByKey(key);
     if (!product) throw new NotFoundException('Account not found');
     const value = this.parseAmount(amount);
-    const investment = await this.investments
-      .findOne({ accountId, key })
-      .lean();
-    if (!investment) throw new NotFoundException('Account not found');
+    return this.withTransaction(async (session) => {
+      const investment = await this.investments
+        .findOne({ accountId, key })
+        .session(session)
+        .lean();
+      if (!investment) throw new NotFoundException('Account not found');
 
-    if (direction === 'in') {
-      const debited = await this.accounts.findOneAndUpdate(
-        { accountId, availableCash: { $gte: value } },
-        { $inc: { availableCash: -value, nextTransferRef: 1 } },
-        { returnDocument: 'before' },
-      );
-      if (!debited) {
-        const account = await this.account(accountId);
-        throw new BadRequestException({
-          code: 'INSUFFICIENT_CASH',
-          message: `You have ${this.pounds(account.availableCash)} available. Choose a lower amount.`,
-          availableCash: account.availableCash,
-        });
+      if (direction === 'in') {
+        const debited = await this.accounts.findOneAndUpdate(
+          { accountId, availableCash: { $gte: value } },
+          { $inc: { availableCash: -value, nextTransferRef: 1 } },
+          { session, returnDocument: 'before' },
+        );
+        if (!debited) {
+          const account = await this.account(accountId, session);
+          throw new BadRequestException({
+            code: 'INSUFFICIENT_CASH',
+            message: `You have ${this.pounds(account.availableCash)} available. Choose a lower amount.`,
+            availableCash: account.availableCash,
+          });
+        }
+        await this.investments.updateOne(
+          { accountId, key },
+          { $inc: { invested: value, currentValue: value } },
+          { session },
+        );
+        return this.recordTransfer(
+          session,
+          accountId,
+          debited.nextTransferRef,
+          product.key,
+          product.name,
+          -value,
+          `Transfer to ${product.name}`,
+          'INVESTMENT_PURCHASE',
+        );
       }
-      await this.investments.updateOne(
-        { accountId, key },
-        { $inc: { invested: value, currentValue: value } },
+
+      const moved = await this.investments.findOneAndUpdate(
+        { accountId, key, currentValue: { $gte: value } },
+        { $inc: { invested: -value, currentValue: -value } },
+        { session, returnDocument: 'before' },
       );
+      if (!moved) {
+        throw new BadRequestException(
+          'That amount is above the balance recorded on this account.',
+        );
+      }
+      const debited = await this.accounts.findOneAndUpdate(
+        { accountId },
+        { $inc: { availableCash: value, nextTransferRef: 1 } },
+        { session, returnDocument: 'before' },
+      );
+      if (!debited) throw new NotFoundException('Account not found');
       return this.recordTransfer(
+        session,
         accountId,
         debited.nextTransferRef,
+        product.key,
         product.name,
-        -value,
-        `Transfer to ${product.name}`,
+        value,
+        `Transfer from ${product.name}`,
+        'INVESTMENT_SALE',
       );
-    }
-
-    const moved = await this.investments.findOneAndUpdate(
-      { accountId, key, currentValue: { $gte: value } },
-      { $inc: { invested: -value, currentValue: -value } },
-      { returnDocument: 'before' },
-    );
-    if (!moved) {
-      throw new BadRequestException(
-        'That amount is above the balance recorded on this account.',
-      );
-    }
-    const debited = await this.accounts.findOneAndUpdate(
-      { accountId },
-      { $inc: { availableCash: value, nextTransferRef: 1 } },
-      { returnDocument: 'before' },
-    );
-    if (!debited) throw new NotFoundException('Account not found');
-    return this.recordTransfer(
-      accountId,
-      debited.nextTransferRef,
-      product.name,
-      value,
-      `Transfer from ${product.name}`,
-    );
+    });
   }
 
   async listDocuments(accountId: string) {
@@ -508,7 +606,12 @@ export class WealthService {
     return this.listNotifications(accountId);
   }
 
-  async setPassword(accountId: string, password: string, confirm: string) {
+  async setPassword(
+    accountId: string,
+    password: string,
+    confirm: string,
+    keepToken?: string,
+  ) {
     if (password.length > 72) {
       throw new BadRequestException(
         'Use a password of 72 characters or fewer.',
@@ -524,38 +627,54 @@ export class WealthService {
       { accountId },
       { passwordHash, passwordUpdated: true },
     );
+    await this.auth.revokeSessions(accountId, keepToken);
     return { status: 'Updated', reference: 'Security updated' };
   }
 
   private async recordTransfer(
+    session: ClientSession,
     accountId: string,
     sequence: number,
+    investmentKey: string,
     investmentName: string,
     signedAmount: number,
     title: string,
+    type: 'INVESTMENT_PURCHASE' | 'INVESTMENT_SALE',
   ) {
     const reference = `TRF-${sequence}`;
-    const balanceAfter = await this.totalBalance(accountId);
+    const balanceAfter = await this.totalBalance(accountId, session);
     const stamp = todayStamp();
     const mask = cashMask(accountId);
-    const created = await this.transactions.create({
-      accountId,
-      reference,
-      title,
-      account: `Cash · ${mask}`,
-      investment: investmentName,
-      dateLabel: stamp.dateLabel,
-      sortKey: stamp.sortKey,
-      status: 'Completed',
-      amount: signedAmount,
-      balanceAfter,
-      method: 'Cash transfer',
-      icon: 'chart',
-      recent: true,
-      deposit: false,
-      funding: true,
-    });
-    const fresh = await this.account(accountId);
+    const [created] = await this.transactions.create(
+      [
+        {
+          accountId,
+          clientId: accountId,
+          reference,
+          transactionId: reference,
+          title,
+          account: `Cash · ${mask}`,
+          investment: investmentName,
+          dateLabel: stamp.dateLabel,
+          sortKey: stamp.sortKey,
+          status: 'Completed',
+          type,
+          amount: signedAmount,
+          balanceAfter,
+          method: 'Cash transfer',
+          icon: 'chart',
+          recent: true,
+          deposit: false,
+          funding: true,
+          applied: true,
+          currency: 'GBP',
+          relatedInvestmentId: investmentKey,
+          createdBy: accountId,
+        },
+      ],
+      { session },
+    );
+    const fresh = await this.account(accountId, session);
     await this.recordAudit(
       accountId,
       'TRANSACTION_CREATED',
@@ -563,11 +682,12 @@ export class WealthService {
       null,
       {
         amount: signedAmount,
-        type: 'ADJUSTMENT',
+        type,
         status: 'COMPLETED',
         investment: investmentName,
       },
       `${title} ${reference}`,
+      session,
     );
     return {
       status: 'Completed',
@@ -580,17 +700,24 @@ export class WealthService {
     };
   }
 
-  private async totalBalance(accountId: string): Promise<number> {
-    const account = await this.account(accountId);
+  private async totalBalance(
+    accountId: string,
+    session?: ClientSession,
+  ): Promise<number> {
+    const account = await this.account(accountId, session);
     const investments = await this.investments
       .find({ accountId })
       .select('currentValue profit')
+      .session(session ?? null)
       .lean();
     return summarise(account.availableCash, investments).currentBalance;
   }
 
-  private async account(accountId: string) {
-    const record = await this.accounts.findOne({ accountId }).lean();
+  private async account(accountId: string, session?: ClientSession) {
+    const record = await this.accounts
+      .findOne({ accountId })
+      .session(session ?? null)
+      .lean();
     if (!record) throw new NotFoundException('Account not found');
     return record;
   }
@@ -628,8 +755,9 @@ export class WealthService {
     previousValue: Record<string, unknown> | null,
     newValue: Record<string, unknown> | null,
     description: string,
+    session?: ClientSession,
   ) {
-    await this.audits.create({
+    const doc = {
       actorId,
       action,
       entityType: action.startsWith('CLIENT') ? 'CLIENT' : 'TRANSACTION',
@@ -639,7 +767,26 @@ export class WealthService {
       ipAddress: '',
       timestamp: new Date(),
       description,
-    });
+    };
+    if (session) await this.audits.create([doc], { session });
+    else await this.audits.create(doc);
+  }
+
+  private async withTransaction<T>(
+    work: (session: ClientSession) => Promise<T>,
+  ): Promise<T> {
+    const session = await this.connection.startSession();
+    try {
+      session.startTransaction();
+      const result = await work(session);
+      await session.commitTransaction();
+      return result;
+    } catch (error) {
+      await session.abortTransaction().catch(() => undefined);
+      throw error;
+    } finally {
+      await session.endSession();
+    }
   }
 
   private pounds(amount: number): string {
@@ -753,4 +900,13 @@ export class WealthService {
       funding: row.funding,
     };
   }
+}
+
+function isDuplicateKey(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: number }).code === 11000
+  );
 }

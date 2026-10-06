@@ -18,9 +18,11 @@ import {
 import { AuthController } from './auth.controller';
 import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
+import { RateLimitModule } from './rate-limit.module';
 
 @Module({
   imports: [
+    RateLimitModule,
     MongooseModule.forFeature([
       { name: Account.name, schema: AccountSchema },
       { name: Session.name, schema: SessionSchema },

@@ -16,6 +16,11 @@ import {
   TRANSACTION_TYPES,
 } from './rules';
 
+export class UpdateClientDto {
+  @IsIn(['Active', 'Suspended'])
+  status!: 'Active' | 'Suspended';
+}
+
 export class CreateClientDto {
   @IsString()
   @MinLength(1)
@@ -38,6 +43,19 @@ export class ListQueryDto {
   @IsOptional() @IsString() @MaxLength(40) clientId?: string;
   @IsOptional() @IsString() @MaxLength(8) page?: string;
   @IsOptional() @IsString() @MaxLength(8) limit?: string;
+  @IsOptional() @IsString() @MaxLength(12) skip?: string;
+}
+
+export class SetAdminPasswordDto {
+  @IsString()
+  @MinLength(8)
+  @MaxLength(72)
+  password!: string;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(72)
+  currentPassword!: string;
 }
 
 export class CreateTransactionDto {
@@ -70,6 +88,8 @@ export class CreateTransactionDto {
 }
 
 export class UpdateTransactionDto {
+  @IsOptional() @IsString() @MaxLength(40) clientId?: string;
+
   @IsOptional()
   @IsIn([...TRANSACTION_STATUSES])
   status?: (typeof TRANSACTION_STATUSES)[number];

@@ -23,13 +23,56 @@ export class SafeExceptionFilter implements ExceptionFilter {
         );
       return;
     }
-    const message = exception instanceof Error ? exception.message : 'Error';
-    console.error(
-      message.replace(/mongodb(\+srv)?:\/\/\S+/gi, 'mongodb://[redacted]'),
-    );
+    console.error(logLine(exception));
+    const code = mongoCode(exception);
+    if (code === 11000) {
+      response.status(HttpStatus.CONFLICT).json({
+        statusCode: HttpStatus.CONFLICT,
+        message: 'That record already exists.',
+      });
+      return;
+    }
+    if (code === 112 || hasLabel(exception, 'TransientTransactionError')) {
+      response.status(HttpStatus.CONFLICT).json({
+        statusCode: HttpStatus.CONFLICT,
+        message: 'This record was updated at the same time. Try again.',
+      });
+      return;
+    }
     response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
       statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
       message: 'Something went wrong.',
     });
   }
+}
+
+function mongoCode(exception: unknown): number | undefined {
+  if (
+    typeof exception !== 'object' ||
+    exception === null ||
+    !('code' in exception)
+  )
+    return undefined;
+  const code = (exception as { code?: unknown }).code;
+  return typeof code === 'number' ? code : undefined;
+}
+
+function hasLabel(exception: unknown, label: string): boolean {
+  if (
+    typeof exception !== 'object' ||
+    exception === null ||
+    !('errorLabels' in exception)
+  ) {
+    return false;
+  }
+  const labels = (exception as { errorLabels?: unknown }).errorLabels;
+  return Array.isArray(labels) && labels.includes(label);
+}
+
+function logLine(exception: unknown): string {
+  const raw = exception instanceof Error ? exception.message : 'Error';
+  return raw
+    .replace(/mongodb(\+srv)?:\/\/\S+/gi, 'mongodb://[redacted]')
+    .replace(/dup key:\s*\{[^}]*\}/gi, 'dup key: [redacted]')
+    .slice(0, 500);
 }

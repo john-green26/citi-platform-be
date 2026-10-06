@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
+  ConflictException,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
@@ -11,15 +12,19 @@ import { roleOf } from '../auth/roles';
 import {
   cashMask,
   productMask,
+  PRODUCTS,
   roundMoney,
   summarise,
   todayStamp,
 } from './figures';
-import { conflictFromDuplicate, parseDay } from './http';
+import { conflictFromDuplicate, pageWindow, parseDay, textField } from './http';
+import { penceToPounds } from './money';
 import {
   canTransitionBond,
   canTransitionStatus,
   canTransitionStock,
+  isLedgerApplied,
+  suspensionBlockReason,
   type TransactionType,
 } from './rules';
 import {
@@ -40,6 +45,7 @@ import type {
   CreateTransactionDto,
   ListQueryDto,
   UpdateBondDto,
+  UpdateClientDto,
   UpdateInvestmentDto,
   UpdateStockDto,
   UpdateTransactionDto,
@@ -56,6 +62,8 @@ type Effect = {
   stockUnits?: number;
   stockAmount?: number;
 };
+
+const BOOK_ADJUSTMENT = 'Book adjustment';
 
 const TITLES: Record<string, string> = {
   DEPOSIT: 'Deposit',
@@ -138,8 +146,10 @@ export class AdminService {
         .limit(5)
         .lean(),
     ]);
-    const availableCash = roundMoney(cashRows[0]?.cash ?? 0);
-    const activelyInvested = roundMoney(investedRows[0]?.value ?? 0);
+    const availableCash = roundMoney(penceToPounds(cashRows[0]?.cash ?? 0));
+    const activelyInvested = roundMoney(
+      penceToPounds(investedRows[0]?.value ?? 0),
+    );
     const names = await this.clientNames([
       ...recentTransactions.map((row) => row.accountId),
       ...pendingActions.map((row) => row.accountId),
@@ -194,7 +204,7 @@ export class AdminService {
       byType: grouped.map((row) => ({
         type: row._id || 'LEGACY',
         count: row.count,
-        amount: roundMoney(row.amount),
+        amount: roundMoney(penceToPounds(row.amount)),
       })),
       audits: audits.items,
     };
@@ -210,7 +220,88 @@ export class AdminService {
     return this.presentClient(account, investments);
   }
 
+  async setClientStatus(
+    actorId: string,
+    accountId: string,
+    status: UpdateClientDto['status'],
+    ip: string,
+  ) {
+    const updated = await this.withTransaction(async (session) => {
+      const account = await this.accounts
+        .findOne({ accountId })
+        .session(session);
+      if (!account) throw new NotFoundException('Account not found');
+      if (roleOf(account) === 'ADMIN' && status !== 'Active') {
+        await this.touchAdminLock(session);
+        const activeAdmins = await this.accounts
+          .countDocuments({ role: 'ADMIN', status: 'Active' })
+          .session(session);
+        const reason = suspensionBlockReason({
+          actorId,
+          targetId: account.accountId,
+          targetIsAdmin: true,
+          targetStatus: account.status,
+          nextStatus: status,
+          activeAdminCount: activeAdmins,
+        });
+        if (reason) throw new UnprocessableEntityException(reason);
+      }
+      const previous = account.status;
+      if (previous !== status) {
+        account.status = status;
+        await account.save({ session });
+        await this.writeAudit(session, {
+          actorId,
+          action: 'STATUS_CHANGED',
+          entityType: 'CLIENT',
+          entityId: accountId,
+          previousValue: { status: previous },
+          newValue: { status },
+          ip,
+          description: `Set account ${accountId} to ${status}`,
+        });
+      }
+      const investments = await this.investments
+        .find({ accountId })
+        .select('currentValue profit')
+        .session(session)
+        .lean();
+      return {
+        body: this.presentClient(account.toObject(), investments),
+        revoke: previous !== status && status !== 'Active',
+      };
+    });
+    if (updated.revoke) await this.auth.revokeSessions(accountId);
+    return updated.body;
+  }
+
+  async listAdministrators() {
+    const rows = await this.accounts
+      .find({ role: 'ADMIN' })
+      .sort({ accountId: 1 })
+      .select('accountId title firstName lastName email role status')
+      .lean();
+    return rows.map((row) => this.presentAdministrator(row));
+  }
+
+  async setAdministratorPassword(
+    actorId: string,
+    targetId: string,
+    password: string,
+    currentPassword: string,
+    ip: string,
+  ) {
+    return this.auth.replaceAdministratorPassword({
+      actorId,
+      targetId,
+      password,
+      currentPassword,
+      ip,
+    });
+  }
+
   async listClients(query: ListQueryDto) {
+    query = this.filters(query);
     const { page, pageSize, skip } = paging(query.page, query.limit);
     const filter: QueryFilter<Account> = { role: { $ne: 'ADMIN' } };
     if (query.status) filter.status = query.status;
@@ -265,8 +356,9 @@ export class AdminService {
   }
 
   async listTransactions(query: ListQueryDto, actor?: Account) {
+    query = this.filters(query);
     const admin = !actor || roleOf(actor) === 'ADMIN';
-    const { page, pageSize, skip } = paging(query.page, query.limit);
+    const { page, pageSize, skip } = ledgerWindow(query);
     const filter: QueryFilter<Transaction> = {};
     if (!admin) filter.accountId = actor?.accountId;
     else if (query.clientId) filter.accountId = query.clientId;
@@ -301,13 +393,17 @@ export class AdminService {
     };
   }
 
-  async getTransaction(reference: string, actor: Account) {
-    const filter: QueryFilter<Transaction> =
-      roleOf(actor) === 'ADMIN'
-        ? { reference }
-        : { reference, accountId: actor.accountId };
-    const row = await this.transactions.findOne(filter).lean();
-    if (!row) throw new NotFoundException('Transaction not found');
+  async getTransaction(reference: string, actor: Account, clientId?: string) {
+    const ownerId = textField(clientId, 40);
+    const rows = await this.transactions
+      .find(
+        roleOf(actor) === 'ADMIN'
+          ? this.transactionFilter(reference, ownerId)
+          : { reference, accountId: actor.accountId },
+      )
+      .limit(2)
+      .lean();
+    const row = this.singleTransaction(rows);
     const names = await this.clientNames([row.accountId]);
     return this.presentTransaction(row, names);
   }
@@ -408,16 +504,22 @@ export class AdminService {
     ip: string,
   ) {
     return this.withTransaction(async (session) => {
-      const row = await this.transactions
-        .findOne({ $or: [{ reference: id }, { transactionId: id }] })
+      const ownerId = textField(dto.clientId, 40);
+      const matches = await this.transactions
+        .find(this.transactionFilter(id, ownerId))
+        .limit(2)
         .session(session);
-      if (!row) throw new NotFoundException('Transaction not found');
+      const row = this.singleTransaction(matches);
+      const owner = await this.accounts
+        .findOne({ accountId: row.accountId })
+        .session(session)
+        .lean();
+      if (!owner) throw new NotFoundException('Account not found');
       const previous = {
         status: canonicalStatus(row.status),
         notes: row.notes ?? '',
         description: row.description ?? '',
-        availableCash: (await this.requireClient(row.accountId, session))
-          .availableCash,
+        availableCash: owner.availableCash,
       };
       if (dto.status && dto.status !== canonicalStatus(row.status)) {
         if (!canTransitionStatus(row.status, dto.status)) {
@@ -434,7 +536,10 @@ export class AdminService {
           );
           row.applied = true;
         }
-        if (dto.status === 'REVERSED' && row.applied) {
+        if (
+          dto.status === 'REVERSED' &&
+          isLedgerApplied(row.status, Boolean(row.applied))
+        ) {
           await this.applyEffect(
             session,
             row.accountId,
@@ -442,6 +547,7 @@ export class AdminService {
             actorId,
             true,
           );
+          row.applied = false;
         }
         row.status = dto.status;
       }
@@ -476,8 +582,9 @@ export class AdminService {
   }
 
   async listInvestments(query: ListQueryDto, actor: Account) {
+    query = this.filters(query);
     const admin = roleOf(actor) === 'ADMIN';
-    const { page, pageSize, skip } = paging(query.page, query.limit);
+    const { page, pageSize, skip } = ledgerWindow(query);
     const filter: QueryFilter<Investment> = {};
     if (!admin) filter.accountId = actor.accountId;
     else if (query.clientId) filter.accountId = query.clientId;
@@ -506,6 +613,15 @@ export class AdminService {
       pageSize,
       total,
     };
+  }
+
+  async getInvestment(actor: Account, id: string) {
+    const admin = roleOf(actor) === 'ADMIN';
+    const row = await this.findInvestment(
+      id,
+      admin ? undefined : actor.accountId,
+    );
+    return this.presentInvestment(row.toObject());
   }
 
   async createInvestment(
@@ -579,60 +695,87 @@ export class AdminService {
     dto: UpdateInvestmentDto,
     ip: string,
   ) {
-    const row = await this.findInvestment(id);
-    if (dto.clientId && dto.clientId !== row.accountId) {
-      const next = await this.requireClient(dto.clientId);
-      row.accountId = next.accountId;
-      row.clientId = next.accountId;
-    }
-    const previous = this.presentInvestment(row.toObject());
-    if (dto.name) row.name = dto.name.trim();
-    if (typeof dto.description === 'string')
-      row.description = dto.description.trim();
-    if (dto.type) {
-      row.type = dto.type.trim();
-      row.category = dto.type.trim();
-    }
-    if (typeof dto.amount === 'number') {
-      const amount = roundMoney(dto.amount);
-      row.invested = amount;
-      row.currentValue = amount;
-    }
-    if (typeof dto.units === 'number') row.units = dto.units;
-    if (typeof dto.purchasePrice === 'number')
-      row.purchasePrice = dto.purchasePrice;
-    if (typeof dto.currentPrice === 'number')
-      row.currentPrice = dto.currentPrice;
-    if (dto.investmentDate !== undefined)
-      row.investmentDate = parseDay(dto.investmentDate, 'an investment date');
-    if (dto.maturityDate !== undefined)
-      row.maturityDate = parseDay(dto.maturityDate, 'a maturity date');
-    this.assertDateOrder(row.investmentDate, row.maturityDate);
-    if (dto.status) row.status = dto.status;
-    if (typeof dto.expectedReturn === 'number')
-      row.expectedReturn = dto.expectedReturn;
-    if (typeof dto.actualReturn === 'number') {
-      row.actualReturn = dto.actualReturn;
-      row.profit = roundMoney(dto.actualReturn);
-    }
-    if (dto.currency) row.currency = dto.currency;
-    row.updatedBy = actorId;
-    await row.save();
-    const next = this.presentInvestment(row.toObject());
-    await this.writeAudit(null, {
-      actorId,
-      action: 'INVESTMENT_UPDATED',
-      entityType: 'INVESTMENT',
-      entityId: next.investmentId,
-      previousValue: previous,
-      newValue: next,
-      ip,
-      description: `Updated investment ${next.name}`,
+    return this.withTransaction(async (session) => {
+      const row = await this.findInvestment(id, undefined, session);
+      if (dto.clientId && dto.clientId !== row.accountId) {
+        throw new UnprocessableEntityException(
+          'An investment cannot be moved to another client.',
+        );
+      }
+      const previous = this.presentInvestment(row.toObject());
+      const cashBefore = await this.accounts
+        .findOne({ accountId: row.accountId })
+        .select('availableCash')
+        .session(session)
+        .lean();
+      if (dto.name) row.name = dto.name.trim();
+      if (typeof dto.description === 'string')
+        row.description = dto.description.trim();
+      if (dto.type) {
+        row.type = dto.type.trim();
+        row.category = dto.type.trim();
+      }
+      let bookDelta = 0;
+      if (typeof dto.amount === 'number') {
+        const amount = roundMoney(dto.amount);
+        bookDelta = roundMoney(amount - row.currentValue);
+        row.invested = amount;
+        row.currentValue = amount;
+      }
+      if (typeof dto.units === 'number') row.units = dto.units;
+      if (typeof dto.purchasePrice === 'number')
+        row.purchasePrice = dto.purchasePrice;
+      if (typeof dto.currentPrice === 'number')
+        row.currentPrice = dto.currentPrice;
+      if (dto.investmentDate !== undefined)
+        row.investmentDate = parseDay(dto.investmentDate, 'an investment date');
+      if (dto.maturityDate !== undefined)
+        row.maturityDate = parseDay(dto.maturityDate, 'a maturity date');
+      this.assertDateOrder(row.investmentDate, row.maturityDate);
+      if (dto.status) row.status = dto.status;
+      if (typeof dto.expectedReturn === 'number')
+        row.expectedReturn = dto.expectedReturn;
+      if (typeof dto.actualReturn === 'number') {
+        row.actualReturn = dto.actualReturn;
+        row.profit = roundMoney(dto.actualReturn);
+      }
+      if (dto.currency) row.currency = dto.currency;
+      row.updatedBy = actorId;
+      await row.save({ session });
+      if (bookDelta !== 0) {
+        await this.recordBookAdjustment(
+          session,
+          actorId,
+          row,
+          bookDelta,
+          previous.amount,
+        );
+      }
+      const next = this.presentInvestment(row.toObject());
+      const cashAfter = await this.accounts
+        .findOne({ accountId: row.accountId })
+        .select('availableCash')
+        .session(session)
+        .lean();
+      await this.writeAudit(session, {
+        actorId,
+        action: 'INVESTMENT_UPDATED',
+        entityType: 'INVESTMENT',
+        entityId: next.investmentId,
+        previousValue: {
+          ...previous,
+          availableCash: cashBefore?.availableCash ?? 0,
+        },
+        newValue: { ...next, availableCash: cashAfter?.availableCash ?? 0 },
+        ip,
+        description: `Updated investment ${next.name}`,
+      });
+      return next;
     });
-    return next;
   }
 
   async listBonds(actor: Account, query: ListQueryDto) {
+    query = this.filters(query);
     const admin = roleOf(actor) === 'ADMIN';
     const { page, pageSize, skip } = paging(query.page, query.limit);
     const filter: QueryFilter<Bond> = {};
@@ -737,67 +880,84 @@ export class AdminService {
     dto: UpdateBondDto,
     ip: string,
   ) {
-    const row = await this.bonds.findOne({ bondId });
-    if (!row) throw new NotFoundException('Bond not found');
-    const previous = this.presentBond(row.toObject());
-    if (dto.status && dto.status !== row.status) {
-      if (!canTransitionBond(row.status, dto.status)) {
+    return this.withTransaction(async (session) => {
+      const row = await this.bonds.findOne({ bondId }).session(session);
+      if (!row) throw new NotFoundException('Bond not found');
+      const previous = this.presentBond(row.toObject());
+      if (dto.status && dto.status !== row.status) {
+        if (!canTransitionBond(row.status, dto.status)) {
+          throw new UnprocessableEntityException(
+            'That status change is not allowed.',
+          );
+        }
+        row.status = dto.status;
+      }
+      if (dto.name) row.name = dto.name.trim();
+      if (dto.code) row.code = dto.code.trim().toUpperCase();
+      if (typeof dto.issuer === 'string') row.issuer = dto.issuer.trim();
+      if (typeof dto.description === 'string')
+        row.description = dto.description.trim();
+      if (typeof dto.faceValue === 'number')
+        row.faceValue = roundMoney(dto.faceValue);
+      if (typeof dto.minimumInvestment === 'number')
+        row.minimumInvestment = roundMoney(dto.minimumInvestment);
+      if (typeof dto.couponRate === 'number') row.couponRate = dto.couponRate;
+      if (typeof dto.interestFrequency === 'string')
+        row.interestFrequency = dto.interestFrequency.trim();
+      if (dto.issueDate !== undefined)
+        row.issueDate = parseDay(dto.issueDate, 'an issue date');
+      if (dto.maturityDate !== undefined)
+        row.maturityDate = parseDay(dto.maturityDate, 'a maturity date');
+      this.assertDateOrder(row.issueDate, row.maturityDate);
+      if (dto.currency) row.currency = dto.currency;
+      if (typeof dto.riskLevel === 'string')
+        row.riskLevel = dto.riskLevel.trim();
+      if (typeof dto.totalAvailableUnits === 'number')
+        row.totalAvailableUnits = dto.totalAvailableUnits;
+      if (typeof dto.remainingUnits === 'number')
+        row.remainingUnits = dto.remainingUnits;
+      if (row.remainingUnits > row.totalAvailableUnits) {
         throw new UnprocessableEntityException(
-          'That status change is not allowed.',
+          'Remaining units cannot exceed the units available.',
         );
       }
-      row.status = dto.status;
-    }
-    if (dto.name) row.name = dto.name.trim();
-    if (dto.code) row.code = dto.code.trim().toUpperCase();
-    if (typeof dto.issuer === 'string') row.issuer = dto.issuer.trim();
-    if (typeof dto.description === 'string')
-      row.description = dto.description.trim();
-    if (typeof dto.faceValue === 'number')
-      row.faceValue = roundMoney(dto.faceValue);
-    if (typeof dto.minimumInvestment === 'number')
-      row.minimumInvestment = roundMoney(dto.minimumInvestment);
-    if (typeof dto.couponRate === 'number') row.couponRate = dto.couponRate;
-    if (typeof dto.interestFrequency === 'string')
-      row.interestFrequency = dto.interestFrequency.trim();
-    if (dto.issueDate !== undefined)
-      row.issueDate = parseDay(dto.issueDate, 'an issue date');
-    if (dto.maturityDate !== undefined)
-      row.maturityDate = parseDay(dto.maturityDate, 'a maturity date');
-    this.assertDateOrder(row.issueDate, row.maturityDate);
-    if (dto.currency) row.currency = dto.currency;
-    if (typeof dto.riskLevel === 'string') row.riskLevel = dto.riskLevel.trim();
-    if (typeof dto.totalAvailableUnits === 'number')
-      row.totalAvailableUnits = dto.totalAvailableUnits;
-    if (typeof dto.remainingUnits === 'number')
-      row.remainingUnits = dto.remainingUnits;
-    if (row.remainingUnits > row.totalAvailableUnits) {
-      throw new UnprocessableEntityException(
-        'Remaining units cannot exceed the units available.',
-      );
-    }
-    if (typeof dto.terms === 'string') row.terms = dto.terms.trim();
-    row.updatedBy = actorId;
-    try {
-      await row.save();
-    } catch (error) {
-      conflictFromDuplicate(error, 'A bond with that code already exists.');
-    }
-    const next = this.presentBond(row.toObject());
-    await this.writeAudit(null, {
-      actorId,
-      action:
-        dto.status && dto.status !== previous.status
-          ? 'STATUS_CHANGED'
-          : 'BOND_UPDATED',
-      entityType: 'BOND',
-      entityId: bondId,
-      previousValue: previous,
-      newValue: next,
-      ip,
-      description: `Updated bond ${next.code}`,
+      const held = await this.bondHoldings
+        .find({ bondId: row.bondId, status: { $ne: 'CLOSED' } })
+        .select('units')
+        .session(session)
+        .lean();
+      const sold = held.reduce((sum, item) => sum + item.units, 0);
+      if (
+        roundUnits(row.totalAvailableUnits - row.remainingUnits) + 0.0001 <
+        sold
+      ) {
+        throw new UnprocessableEntityException(
+          'Remaining units cannot ignore units already held by clients.',
+        );
+      }
+      if (typeof dto.terms === 'string') row.terms = dto.terms.trim();
+      row.updatedBy = actorId;
+      try {
+        await row.save({ session });
+      } catch (error) {
+        conflictFromDuplicate(error, 'A bond with that code already exists.');
+      }
+      const next = this.presentBond(row.toObject());
+      await this.writeAudit(session, {
+        actorId,
+        action:
+          dto.status && dto.status !== previous.status
+            ? 'STATUS_CHANGED'
+            : 'BOND_UPDATED',
+        entityType: 'BOND',
+        entityId: bondId,
+        previousValue: previous,
+        newValue: next,
+        ip,
+        description: `Updated bond ${next.code}`,
+      });
+      return next;
     });
-    return next;
   }
 
   async bondInvestors(bondId: string) {
@@ -815,6 +975,7 @@ export class AdminService {
   }
 
   async listStocks(actor: Account, query: ListQueryDto) {
+    query = this.filters(query);
     const admin = roleOf(actor) === 'ADMIN';
     const { page, pageSize, skip } = paging(query.page, query.limit);
     const filter: QueryFilter<Stock> = {};
@@ -917,52 +1078,58 @@ export class AdminService {
     dto: UpdateStockDto,
     ip: string,
   ) {
-    const row = await this.stocks.findOne({ stockId });
-    if (!row) throw new NotFoundException('Stock not found');
-    const previous = this.presentStock(row.toObject());
-    if (dto.status && dto.status !== row.status) {
-      if (!canTransitionStock(row.status, dto.status)) {
-        throw new UnprocessableEntityException(
-          'That status change is not allowed.',
+    return this.withTransaction(async (session) => {
+      const row = await this.stocks.findOne({ stockId }).session(session);
+      if (!row) throw new NotFoundException('Stock not found');
+      const previous = this.presentStock(row.toObject());
+      if (dto.status && dto.status !== row.status) {
+        if (!canTransitionStock(row.status, dto.status)) {
+          throw new UnprocessableEntityException(
+            'That status change is not allowed.',
+          );
+        }
+        row.status = dto.status;
+      }
+      if (dto.symbol) row.symbol = dto.symbol.trim().toUpperCase();
+      if (dto.companyName) row.companyName = dto.companyName.trim();
+      if (typeof dto.description === 'string')
+        row.description = dto.description.trim();
+      if (typeof dto.exchange === 'string') row.exchange = dto.exchange.trim();
+      if (typeof dto.sector === 'string') row.sector = dto.sector.trim();
+      if (typeof dto.currentPrice === 'number')
+        row.currentPrice = roundMoney(dto.currentPrice);
+      if (dto.currency) row.currency = dto.currency;
+      if (typeof dto.availableQuantity === 'number')
+        row.availableQuantity = dto.availableQuantity;
+      row.updatedBy = actorId;
+      try {
+        await row.save({ session });
+      } catch (error) {
+        conflictFromDuplicate(
+          error,
+          'A stock with that symbol already exists.',
         );
       }
-      row.status = dto.status;
-    }
-    if (dto.symbol) row.symbol = dto.symbol.trim().toUpperCase();
-    if (dto.companyName) row.companyName = dto.companyName.trim();
-    if (typeof dto.description === 'string')
-      row.description = dto.description.trim();
-    if (typeof dto.exchange === 'string') row.exchange = dto.exchange.trim();
-    if (typeof dto.sector === 'string') row.sector = dto.sector.trim();
-    if (typeof dto.currentPrice === 'number')
-      row.currentPrice = roundMoney(dto.currentPrice);
-    if (dto.currency) row.currency = dto.currency;
-    if (typeof dto.availableQuantity === 'number')
-      row.availableQuantity = dto.availableQuantity;
-    row.updatedBy = actorId;
-    try {
-      await row.save();
-    } catch (error) {
-      conflictFromDuplicate(error, 'A stock with that symbol already exists.');
-    }
-    const next = this.presentStock(row.toObject());
-    await this.writeAudit(null, {
-      actorId,
-      action:
-        dto.status && dto.status !== previous.status
-          ? 'STATUS_CHANGED'
-          : 'STOCK_UPDATED',
-      entityType: 'STOCK',
-      entityId: stockId,
-      previousValue: previous,
-      newValue: next,
-      ip,
-      description: `Updated stock ${next.symbol}`,
+      const next = this.presentStock(row.toObject());
+      await this.writeAudit(session, {
+        actorId,
+        action:
+          dto.status && dto.status !== previous.status
+            ? 'STATUS_CHANGED'
+            : 'STOCK_UPDATED',
+        entityType: 'STOCK',
+        entityId: stockId,
+        previousValue: previous,
+        newValue: next,
+        ip,
+        description: `Updated stock ${next.symbol}`,
+      });
+      return next;
     });
-    return next;
   }
 
   async listAudits(query: ListQueryDto) {
+    query = this.filters(query);
     const { page, pageSize, skip } = paging(query.page, query.limit);
     const filter: QueryFilter<AuditLog> = {};
     if (query.type) filter.entityType = query.type;
@@ -1118,7 +1285,31 @@ export class AdminService {
   private effectFromRow(row: Transaction): Effect {
     const type = (row.type || 'ADJUSTMENT') as TransactionType;
     const cash = roundMoney(row.amount);
+    if (
+      row.type === 'ADJUSTMENT' &&
+      row.method === BOOK_ADJUSTMENT &&
+      row.relatedInvestmentId
+    ) {
+      return {
+        cash: 0,
+        investmentKey: row.relatedInvestmentId,
+        investmentDelta: cash,
+      };
+    }
     const units = row.units ?? 0;
+    if (!row.type && row.title.startsWith('Transfer ')) {
+      const product = PRODUCTS.find(
+        (item) => row.investment === item.name || row.title.endsWith(item.name),
+      );
+      if (product) {
+        const into = row.title.startsWith('Transfer to');
+        return {
+          cash,
+          investmentKey: product.key,
+          investmentDelta: into ? Math.abs(cash) : -Math.abs(cash),
+        };
+      }
+    }
     if (type === 'INVESTMENT_PURCHASE' || type === 'INVESTMENT_SALE') {
       if (row.relatedStockId) {
         const buying = type === 'INVESTMENT_PURCHASE';
@@ -1305,20 +1496,17 @@ export class AdminService {
     actorId: string,
   ) {
     const buying = units > 0;
-    const stock = await this.stocks.findOne({ stockId }).session(session);
-    if (!stock) throw new NotFoundException('Stock not found');
-    if (
-      buying &&
-      stock.availableQuantity > 0 &&
-      stock.availableQuantity < units
-    ) {
+    const stock = await this.stocks.findOneAndUpdate(
+      buying ? { stockId, availableQuantity: { $gte: units } } : { stockId },
+      { $inc: { availableQuantity: roundUnits(-units) } },
+      { session, returnDocument: 'after' },
+    );
+    if (!stock) {
+      const exists = await this.stocks.exists({ stockId }).session(session);
+      if (!exists) throw new NotFoundException('Stock not found');
       throw new UnprocessableEntityException(
         'That stock does not have enough quantity available.',
       );
-    }
-    if (stock.availableQuantity > 0) {
-      stock.availableQuantity = roundUnits(stock.availableQuantity - units);
-      await stock.save({ session });
     }
     const existing = await this.stockHoldings
       .findOne({ accountId: clientId, stockId })
@@ -1446,6 +1634,24 @@ export class AdminService {
     return [account.title, account.firstName, account.lastName]
       .filter(Boolean)
       .join(' ');
+  }
+
+  private presentAdministrator(account: {
+    accountId: string;
+    title?: string;
+    firstName: string;
+    lastName?: string;
+    email: string;
+    role?: string;
+    status: string;
+  }) {
+    return {
+      accountId: account.accountId,
+      name: this.displayName(account),
+      email: account.email,
+      role: roleOf(account),
+      status: account.status,
+    };
   }
 
   private presentClient(
@@ -1648,6 +1854,103 @@ export class AdminService {
     else await this.audits.create(doc);
   }
 
+  private transactionFilter(
+    id: string,
+    clientId?: string,
+  ): QueryFilter<Transaction> {
+    const filter: QueryFilter<Transaction> = {
+      $or: [{ reference: id }, { transactionId: id }],
+    };
+    if (clientId) filter.accountId = clientId;
+    return filter;
+  }
+
+  private singleTransaction<T>(rows: T[]): T {
+    if (rows.length > 1) {
+      throw new ConflictException(
+        'More than one transaction uses that reference. Include the client id.',
+      );
+    }
+    const row = rows[0];
+    if (!row) throw new NotFoundException('Transaction not found');
+    return row;
+  }
+
+  private filters(query: ListQueryDto): ListQueryDto {
+    return {
+      q: textField(query.q, 120),
+      status: textField(query.status, 40),
+      type: textField(query.type, 40),
+      clientId: textField(query.clientId, 40),
+      page: textField(query.page, 8),
+      limit: textField(query.limit, 8),
+      skip: textField(query.skip, 12),
+    };
+  }
+
+  private async recordBookAdjustment(
+    session: ClientSession,
+    actorId: string,
+    row: Investment,
+    bookDelta: number,
+    previousAmount: number,
+  ) {
+    const reference = `ADJ-${randomBytes(4).toString('hex').toUpperCase()}`;
+    const balanceAfter = await this.balanceOf(session, row.accountId);
+    const stamp = todayStamp();
+    const mask = cashMask(row.accountId);
+    await this.transactions.create(
+      [
+        {
+          accountId: row.accountId,
+          clientId: row.clientId || row.accountId,
+          reference,
+          transactionId: reference,
+          title: BOOK_ADJUSTMENT,
+          account: `Cash · ${mask}`,
+          investment: row.name,
+          dateLabel: stamp.dateLabel,
+          sortKey: stamp.sortKey,
+          status: 'COMPLETED',
+          amount: bookDelta,
+          balanceAfter,
+          method: BOOK_ADJUSTMENT,
+          icon: 'chart',
+          recent: true,
+          deposit: false,
+          funding: false,
+          type: 'ADJUSTMENT',
+          currency: row.currency || 'GBP',
+          description: `Recorded value of ${row.name} set from ${previousAmount} to ${roundMoney(previousAmount + bookDelta)}. Available cash was not changed.`,
+          notes: '',
+          createdBy: actorId,
+          updatedBy: actorId,
+          relatedInvestmentId: row.key,
+          applied: true,
+        },
+      ],
+      { session },
+    );
+  }
+
+  private async touchAdminLock(session: ClientSession) {
+    const locks = this.connection.collection<{
+      _id: string;
+      createdAt?: Date;
+      touchedAt?: Date;
+    }>('admin_locks');
+    await locks.updateOne(
+      { _id: 'administrators' },
+      { $setOnInsert: { createdAt: new Date() } },
+      { upsert: true },
+    );
+    await locks.updateOne(
+      { _id: 'administrators' },
+      { $set: { touchedAt: new Date() } },
+      { session },
+    );
+  }
+
   private async withTransaction<T>(
     work: (session: ClientSession) => Promise<T>,
   ): Promise<T> {
@@ -1674,9 +1977,34 @@ export class AdminService {
   }
 }
 
+function ledgerWindow(query: { page?: string; limit?: string; skip?: string }) {
+  return pageWindow(query.page, query.limit, query.skip, {
+    defaultLimit: 100,
+    maxLimit: 500,
+  });
+}
+
 function paging(page?: string, limit?: string) {
-  const pageSize = Math.min(100, Math.max(1, Number(limit) || 20));
-  const current = Math.max(1, Number(page) || 1);
+  const parsedLimit = Number(limit);
+  const parsedPage = Number(page);
+  const pageSize = Math.min(
+    100,
+    Math.max(
+      1,
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.floor(parsedLimit)
+        : 20,
+    ),
+  );
+  const current = Math.min(
+    10_000,
+    Math.max(
+      1,
+      Number.isFinite(parsedPage) && parsedPage > 0
+        ? Math.floor(parsedPage)
+        : 1,
+    ),
+  );
   return { page: current, pageSize, skip: (current - 1) * pageSize };
 }
 

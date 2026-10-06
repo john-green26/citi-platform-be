@@ -10,6 +10,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Request } from 'express';
 import { Model } from 'mongoose';
 import { Account, Session } from '../wealth/schemas';
+import { INACTIVE_ACCOUNT_MESSAGE } from './messages';
 import { IS_PUBLIC_KEY } from './public.decorator';
 import { ROLES_KEY, roleOf, type Role } from './roles';
 import { readSessionCookie } from './session-cookie';
@@ -43,7 +44,13 @@ export class AuthGuard implements CanActivate {
     const account = await this.accounts
       .findOne({ accountId: session.accountId })
       .lean();
-    if (!account) throw new UnauthorizedException();
+    if (!account || account.status !== 'Active') {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: INACTIVE_ACCOUNT_MESSAGE,
+      });
+    }
+    if (session.revokedAt) throw new UnauthorizedException();
 
     request.user = account;
     const required = this.reflector.getAllAndOverride<Role[] | undefined>(

@@ -2,15 +2,16 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  NotFoundException,
   OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectModel } from '@nestjs/mongoose';
+import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import bcrypt from 'bcryptjs';
 import { isEmail } from 'class-validator';
-import { randomBytes } from 'node:crypto';
-import { Model } from 'mongoose';
+import { randomBytes, randomInt } from 'node:crypto';
+import { Connection, Model } from 'mongoose';
 import { checkPassword, isPasswordAcceptable } from '../wealth/rules';
 import { productMask, PRODUCTS } from '../wealth/figures';
 import {
@@ -21,12 +22,18 @@ import {
   Investment,
   Session,
 } from '../wealth/schemas';
+import {
+  assertDeployableAdminPassword,
+  DEFAULT_ADMIN_PASSWORD,
+} from './admin-password';
+import { LoginThrottle } from './login-throttle';
+import { INACTIVE_ACCOUNT_MESSAGE } from './messages';
+import { RateLimitService } from './rate-limit.service';
 import { roleOf, type Role } from './roles';
 import { SESSION_TTL_MS } from './session-cookie';
 
 const BCRYPT_ROUNDS = 12;
 const DEFAULT_ADMIN_EMAIL = 'admin@platform.com';
-const DEFAULT_ADMIN_PASSWORD = 'Admin@321';
 
 export type OpenedAccount = {
   accountId: string;
@@ -52,6 +59,7 @@ export function splitName(name: string): {
 
 @Injectable()
 export class AuthService implements OnModuleInit {
+  private readonly throttle: LoginThrottle;
   private readonly dummyHash = bcrypt.hashSync(
     'invalid-password-placeholder',
     BCRYPT_ROUNDS,
@@ -59,6 +67,8 @@ export class AuthService implements OnModuleInit {
 
   constructor(
     private readonly config: ConfigService,
+    @InjectConnection() private readonly connection: Connection,
+    private readonly rates: RateLimitService,
     @InjectModel(Account.name) private readonly accounts: Model<Account>,
     @InjectModel(Session.name) private readonly sessions: Model<Session>,
     @InjectModel(Banking.name) private readonly banking: Model<Banking>,
@@ -67,7 +77,9 @@ export class AuthService implements OnModuleInit {
     @InjectModel(AccountDocumentRecord.name)
     private readonly documents: Model<AccountDocumentRecord>,
     @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
-  ) {}
+  ) {
+    this.throttle = new LoginThrottle(this.rates);
+  }
 
   async onModuleInit(): Promise<void> {
     await this.ensurePlatformAdmin(false);
@@ -99,6 +111,7 @@ export class AuthService implements OnModuleInit {
     email: string;
   }> {
     const { email, password } = this.adminCredentials();
+    assertDeployableAdminPassword(password);
     if (!isEmail(email)) {
       throw new Error('ADMIN_EMAIL must be a valid email address.');
     }
@@ -194,23 +207,91 @@ export class AuthService implements OnModuleInit {
     password: string,
   ): Promise<{ token: string; role: Role }> {
     const normalised = email.trim().toLowerCase();
+    const attempts = `signin:${normalised}`;
+    await this.throttle.assertAllowed(attempts);
     const account = await this.accounts
       .findOne({ email: normalised })
       .select('+passwordHash')
       .lean();
     const hash = account?.passwordHash || this.dummyHash;
     const matches = await bcrypt.compare(password, hash);
-    if (!account || !matches) {
-      throw new UnauthorizedException('Email or password is incorrect.');
+    if (!account || !matches || account.status !== 'Active') {
+      await this.throttle.recordFailure(attempts);
+      await this.throttle.assertAllowed(attempts);
+      if (!account || !matches) {
+        throw new UnauthorizedException('Email or password is incorrect.');
+      }
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: INACTIVE_ACCOUNT_MESSAGE,
+      });
     }
+    await this.throttle.recordSuccess(attempts);
     return {
       token: await this.openSession(account.accountId),
       role: roleOf(account),
     };
   }
 
+  async revokeSessions(accountId: string, keepToken?: string): Promise<void> {
+    const filter: { accountId: string; token?: { $ne: string } } = {
+      accountId,
+    };
+    if (keepToken) filter.token = { $ne: keepToken };
+    await this.sessions.updateMany(filter, { $set: { revokedAt: new Date() } });
+  }
+
   async logout(token: string | undefined): Promise<void> {
     if (token) await this.sessions.deleteOne({ token });
+  }
+
+  /** An administrator sets another administrator's password. No email reset. */
+  async replaceAdministratorPassword(input: {
+    actorId: string;
+    targetId: string;
+    password: string;
+    currentPassword: string;
+    ip: string;
+  }): Promise<{ status: 'Updated' }> {
+    const actor = await this.accounts
+      .findOne({ accountId: input.actorId })
+      .select('+passwordHash');
+    if (!actor?.passwordHash) throw new UnauthorizedException();
+    const currentMatches = await bcrypt.compare(
+      input.currentPassword,
+      actor.passwordHash,
+    );
+    if (!currentMatches) {
+      throw new UnauthorizedException('Current password is incorrect.');
+    }
+    if (input.actorId === input.targetId) {
+      throw new BadRequestException(
+        'Use security settings to change your own password.',
+      );
+    }
+    const target = await this.accounts.findOne({ accountId: input.targetId });
+    if (!target || roleOf(target) !== 'ADMIN') {
+      throw new NotFoundException('Administrator not found.');
+    }
+    this.assertPassword(input.password);
+    const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
+    await this.accounts.updateOne(
+      { accountId: target.accountId },
+      { passwordHash, passwordUpdated: true },
+    );
+    await this.revokeSessions(target.accountId);
+    await this.audits.create({
+      actorId: input.actorId,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'CLIENT',
+      entityId: target.accountId,
+      previousValue: null,
+      newValue: { accountId: target.accountId, role: 'ADMIN' },
+      ipAddress: input.ip,
+      timestamp: new Date(),
+      description: `Set a new password for administrator ${target.accountId}`,
+    });
+    return { status: 'Updated' };
   }
 
   private async openAccount(input: {
@@ -228,30 +309,35 @@ export class AuthService implements OnModuleInit {
     const email = input.email.trim().toLowerCase();
     const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const accountId = String(
-        Math.floor(10_000_000 + Math.random() * 90_000_000),
-      );
+      const accountId = String(randomInt(10_000_000, 100_000_000));
+      const session = await this.connection.startSession();
       try {
-        await this.accounts.create({
-          accountId,
-          userId: accountId,
-          email,
-          passwordHash,
-          firstName,
-          lastName,
-          role: input.role,
-          membership: input.role === 'ADMIN' ? 'Staff' : 'Gold',
-          accountType:
-            input.role === 'ADMIN' ? 'Administrator' : 'Personal · Gold',
-          baseCurrency: 'GBP · British pound',
-          status: 'Active',
-          availableCash: 0,
-          passwordUpdated: input.role === 'ADMIN',
-        });
-        await this.banking.create({
-          accountId,
-          currency: 'GBP · British pound',
-        });
+        session.startTransaction();
+        await this.accounts.create(
+          [
+            {
+              accountId,
+              userId: accountId,
+              email,
+              passwordHash,
+              firstName,
+              lastName,
+              role: input.role,
+              membership: input.role === 'ADMIN' ? 'Staff' : 'Gold',
+              accountType:
+                input.role === 'ADMIN' ? 'Administrator' : 'Personal · Gold',
+              baseCurrency: 'GBP · British pound',
+              status: 'Active',
+              availableCash: 0,
+              passwordUpdated: input.role === 'ADMIN',
+            },
+          ],
+          { session },
+        );
+        await this.banking.create(
+          [{ accountId, currency: 'GBP · British pound' }],
+          { session },
+        );
         await this.investments.insertMany(
           PRODUCTS.map((product) => ({
             accountId,
@@ -271,17 +357,49 @@ export class AuthService implements OnModuleInit {
             createdBy: input.actorId,
             updatedBy: input.actorId,
           })),
+          { session },
         );
         if (input.role === 'CLIENT') {
-          await this.documents.create({
-            accountId,
-            slug: 'account-opening',
-            title: 'Account opening confirmation',
-            subtitle: 'Personal account',
-            category: 'Account',
-            period: `Personal account •••• ${accountId.slice(-4)}`,
-          });
+          await this.documents.create(
+            [
+              {
+                accountId,
+                slug: 'account-opening',
+                title: 'Account opening confirmation',
+                subtitle: 'Personal account',
+                category: 'Account',
+                period: `Personal account •••• ${accountId.slice(-4)}`,
+              },
+            ],
+            { session },
+          );
         }
+        await this.audits.create(
+          [
+            {
+              actorId: input.actorId,
+              action: input.action,
+              entityType: 'CLIENT',
+              entityId: accountId,
+              previousValue: null,
+              newValue: {
+                accountId,
+                email,
+                firstName,
+                lastName,
+                role: input.role,
+              },
+              ipAddress: input.ip,
+              timestamp: new Date(),
+              description:
+                input.action === 'ADMIN_BOOTSTRAPPED'
+                  ? 'Seeded an administrator account.'
+                  : `Created client account ${accountId}`,
+            },
+          ],
+          { session },
+        );
+        await session.commitTransaction();
         const opened: OpenedAccount = {
           accountId,
           email,
@@ -292,36 +410,9 @@ export class AuthService implements OnModuleInit {
           status: 'Active',
           availableCash: 0,
         };
-        await this.audits.create({
-          actorId: input.actorId,
-          action: input.action,
-          entityType: 'CLIENT',
-          entityId: accountId,
-          previousValue: null,
-          newValue: {
-            accountId,
-            email,
-            firstName,
-            lastName,
-            role: input.role,
-          },
-          ipAddress: input.ip,
-          timestamp: new Date(),
-          description:
-            input.action === 'ADMIN_BOOTSTRAPPED'
-              ? 'Seeded an administrator account.'
-              : `Created client account ${accountId}`,
-        });
         return opened;
       } catch (error) {
-        await this.accounts.deleteOne({ accountId });
-        await this.banking.deleteOne({ accountId });
-        await this.investments.deleteMany({ accountId });
-        await this.documents.deleteMany({ accountId });
-        await this.audits.deleteMany({
-          entityId: accountId,
-          action: input.action,
-        });
+        await session.abortTransaction().catch(() => undefined);
         if (duplicateField(error) === 'email') {
           throw new ConflictException(
             'An account with that email already exists.',
@@ -329,6 +420,8 @@ export class AuthService implements OnModuleInit {
         }
         if (duplicateField(error) === 'accountId' && attempt < 4) continue;
         throw error;
+      } finally {
+        await session.endSession();
       }
     }
     throw new ConflictException('Could not open an account. Try again.');

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { AuthModule } from './auth/auth.module';
+import { RateLimitModule } from './auth/rate-limit.module';
 import { DatabaseModule } from './database/database.module';
 import { WealthModule } from './wealth/wealth.module';
 
@@ -8,6 +9,7 @@ import { WealthModule } from './wealth/wealth.module';
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     DatabaseModule,
+    RateLimitModule,
     AuthModule,
     WealthModule,
   ],
