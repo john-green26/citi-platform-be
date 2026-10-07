@@ -1,10 +1,12 @@
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
   OnModuleInit,
   UnauthorizedException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
@@ -28,7 +30,16 @@ import {
 } from './admin-password';
 import { LoginThrottle } from './login-throttle';
 import { INACTIVE_ACCOUNT_MESSAGE } from './messages';
+import { AdminNotifyService } from './admin-notify.service';
+import { MailService } from './mail.service';
+import { resetLinkBase } from './password-reset';
 import { RateLimitService } from './rate-limit.service';
+import {
+  WELCOME_HEADER_CID,
+  WELCOME_SEND_FAILED,
+  welcomeEmail,
+  welcomeHeaderBytes,
+} from './welcome-email';
 import { roleOf, type Role } from './roles';
 import { SESSION_TTL_MS } from './session-cookie';
 
@@ -77,6 +88,8 @@ export class AuthService implements OnModuleInit {
     @InjectModel(AccountDocumentRecord.name)
     private readonly documents: Model<AccountDocumentRecord>,
     @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
+    private readonly alerts: AdminNotifyService,
+    private readonly mail: MailService,
   ) {
     this.throttle = new LoginThrottle(this.rates);
   }
@@ -188,24 +201,89 @@ export class AuthService implements OnModuleInit {
     return { status: 'reset', email };
   }
 
-  createClient(input: {
+  /**
+   * Opens a client account with the password the administrator typed.
+   * When mail is configured, that same password is emailed once. If that
+   * send is refused, the account is removed. When mail is not configured,
+   * the account is still opened and no email is sent.
+   */
+  async createClient(input: {
     name: string;
     email: string;
-    password: string;
+    temporaryPassword: string;
     actorId: string;
     ip: string;
-  }): Promise<OpenedAccount> {
-    return this.openAccount({
+  }): Promise<OpenedAccount & { emailSent: boolean }> {
+    const password = input.temporaryPassword;
+    if (typeof password !== 'string' || password.trim() === '') {
+      throw new UnprocessableEntityException('Enter a temporary password.');
+    }
+    this.assertPassword(password);
+    const opened = await this.openAccount({
       ...input,
+      password,
       role: 'CLIENT',
       action: 'CLIENT_CREATED',
     });
+    if (!this.mail.isConfigured()) {
+      return { ...opened, emailSent: false };
+    }
+    const message = welcomeEmail({
+      name: opened.displayName,
+      email: opened.email,
+      password,
+      loginUrl: resetLinkBase(
+        this.config.get<string>('APP_URL'),
+        this.config.get<string>('CORS_ORIGIN'),
+      ),
+    });
+    try {
+      await this.mail.send({
+        to: opened.email,
+        ...message,
+        attachments: [
+          {
+            filename: 'client-welcome-header.png',
+            content: welcomeHeaderBytes(),
+            cid: WELCOME_HEADER_CID,
+            contentType: 'image/png',
+          },
+        ],
+      });
+    } catch (error) {
+      await this.deleteOpenedAccount(opened.accountId);
+      const detail = error instanceof Error ? error.message : 'send error';
+      console.error(
+        `Welcome email failed: ${detail.split(password).join('[redacted]')}`,
+      );
+      throw new BadGatewayException(WELCOME_SEND_FAILED);
+    }
+    await this.audits.create({
+      actorId: input.actorId,
+      action: 'WELCOME_SENT',
+      entityType: 'CLIENT',
+      entityId: opened.accountId,
+      previousValue: null,
+      newValue: { email: opened.email },
+      ipAddress: input.ip,
+      timestamp: new Date(),
+      description: 'Sent the account welcome email.',
+    });
+    return { ...opened, emailSent: true };
   }
 
+  /**
+   * Checks the password. When the account has an authenticator enrolled the
+   * session is not opened yet; the caller gets a short-lived challenge and
+   * must present a code first.
+   */
   async login(
     email: string,
     password: string,
-  ): Promise<{ token: string; role: Role }> {
+  ): Promise<
+    | { kind: 'session'; token: string; role: Role }
+    | { kind: 'mfa'; accountId: string; role: Role }
+  > {
     const normalised = email.trim().toLowerCase();
     const attempts = `signin:${normalised}`;
     await this.throttle.assertAllowed(attempts);
@@ -227,18 +305,77 @@ export class AuthService implements OnModuleInit {
       });
     }
     await this.throttle.recordSuccess(attempts);
+    if (account.mfaEnabled) {
+      return {
+        kind: 'mfa',
+        accountId: account.accountId,
+        role: roleOf(account),
+      };
+    }
     return {
+      kind: 'session',
       token: await this.openSession(account.accountId),
       role: roleOf(account),
     };
   }
 
-  async revokeSessions(accountId: string, keepToken?: string): Promise<void> {
+  /** Opens a session after the authenticator code was accepted. */
+  async signInVerified(
+    accountId: string,
+  ): Promise<{ token: string; role: Role }> {
+    const account = await this.accounts.findOne({ accountId }).lean();
+    if (!account || account.status !== 'Active') {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: INACTIVE_ACCOUNT_MESSAGE,
+      });
+    }
+    return { token: await this.openSession(accountId), role: roleOf(account) };
+  }
+
+  /** A completed password reset clears that email's failed-attempt counter. */
+  async clearSignInLock(email: string): Promise<void> {
+    await this.throttle.recordSuccess(`signin:${email.trim().toLowerCase()}`);
+  }
+
+  async revokeSessions(accountId: string, keepToken?: string): Promise<number> {
     const filter: { accountId: string; token?: { $ne: string } } = {
       accountId,
     };
     if (keepToken) filter.token = { $ne: keepToken };
-    await this.sessions.updateMany(filter, { $set: { revokedAt: new Date() } });
+    const result = await this.sessions.updateMany(filter, {
+      $set: { revokedAt: new Date() },
+    });
+    return result.modifiedCount;
+  }
+
+  /** Revokes every session except the one making the request. */
+  async revokeOtherSessions(
+    accountId: string,
+    keepToken: string | undefined,
+    ip: string,
+  ): Promise<{ revoked: number }> {
+    if (!keepToken) throw new UnauthorizedException();
+    const revoked = await this.revokeSessions(accountId, keepToken);
+    await this.audits.create({
+      actorId: accountId,
+      action: 'SESSIONS_REVOKED',
+      entityType: 'CLIENT',
+      entityId: accountId,
+      previousValue: null,
+      newValue: { revoked },
+      ipAddress: ip,
+      timestamp: new Date(),
+      description:
+        'Signed out every other session. The current session was kept.',
+    });
+    await this.alerts.notify({
+      key: `sessions-${accountId}-${Date.now()}`,
+      title: 'Other sessions signed out',
+      body: `Account ${accountId} signed out ${revoked} other session${revoked === 1 ? '' : 's'}.`,
+      href: '/admin/clients',
+    });
+    return { revoked };
   }
 
   async logout(token: string | undefined): Promise<void> {
@@ -290,6 +427,12 @@ export class AuthService implements OnModuleInit {
       ipAddress: input.ip,
       timestamp: new Date(),
       description: `Set a new password for administrator ${target.accountId}`,
+    });
+    await this.alerts.notify({
+      key: `password-admin-${target.accountId}-${Date.now()}`,
+      title: 'Administrator password changed',
+      body: `The password for administrator ${target.accountId} was replaced. Their sessions were signed out.`,
+      href: '/admin/settings',
     });
     return { status: 'Updated' };
   }
@@ -439,6 +582,14 @@ export class AuthService implements OnModuleInit {
         'Use 8 or more characters with an uppercase letter, a lowercase letter, and a number or symbol.',
       );
     }
+  }
+
+  private async deleteOpenedAccount(accountId: string): Promise<void> {
+    await this.accounts.deleteOne({ accountId });
+    await this.banking.deleteOne({ accountId });
+    await this.investments.deleteMany({ accountId });
+    await this.documents.deleteMany({ accountId });
+    await this.audits.deleteMany({ entityId: accountId });
   }
 
   private async openSession(accountId: string): Promise<string> {

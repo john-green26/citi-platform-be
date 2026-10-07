@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
@@ -9,25 +10,45 @@ import bcrypt from 'bcryptjs';
 import { isEmail } from 'class-validator';
 import { ClientSession, Connection, Model } from 'mongoose';
 import {
+  ALLOCATION_SCOPE,
   buildAllocation,
   buildPerformance,
+  canonicalBucket,
   cashMask,
+  holdingWeights,
   productByKey,
   roundMoney,
   summarise,
   todayStamp,
+  withHoldings,
 } from './figures';
+import { AdminNotifyService } from '../auth/admin-notify.service';
 import { AuthService } from '../auth/auth.service';
+import { EmailChangeService } from '../auth/email-change.service';
+import { mfaStatus } from '../auth/password-reset';
 import { roleOf } from '../auth/roles';
 import { pageWindow, parseDay } from './http';
-import { isPasswordAcceptable, checkPassword } from './rules';
+import {
+  isPasswordAcceptable,
+  checkPassword,
+  CLIENT_LEDGER_FORBIDDEN,
+} from './rules';
+import {
+  statementFileName,
+  statementPdf,
+  type StatementInput,
+} from './statements';
 import {
   Account,
   AccountDocumentRecord,
   AuditLog,
   Banking,
+  Bond,
+  BondHolding,
   Investment,
   Notification,
+  Stock,
+  StockHolding,
   Transaction,
 } from './schemas';
 
@@ -41,6 +62,18 @@ const COUNTRIES = [
 ];
 const CURRENCIES = ['GBP · British pound', 'EUR · Euro', 'USD · US dollar'];
 
+type HoldingLine = {
+  key: string;
+  name: string;
+  category: string;
+  mask: string;
+  invested: number;
+  currentValue: number;
+  profit: number;
+  profitLabel: string;
+  status: string;
+};
+
 @Injectable()
 export class WealthService {
   constructor(
@@ -50,6 +83,12 @@ export class WealthService {
     @InjectModel(Banking.name) private readonly banking: Model<Banking>,
     @InjectModel(Investment.name)
     private readonly investments: Model<Investment>,
+    @InjectModel(Bond.name) private readonly bonds: Model<Bond>,
+    @InjectModel(BondHolding.name)
+    private readonly bondHoldings: Model<BondHolding>,
+    @InjectModel(Stock.name) private readonly stocks: Model<Stock>,
+    @InjectModel(StockHolding.name)
+    private readonly stockHoldings: Model<StockHolding>,
     @InjectModel(Transaction.name)
     private readonly transactions: Model<Transaction>,
     @InjectModel(AccountDocumentRecord.name)
@@ -57,6 +96,8 @@ export class WealthService {
     @InjectModel(Notification.name)
     private readonly notifications: Model<Notification>,
     @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
+    private readonly emailChanges: EmailChangeService,
+    private readonly alerts: AdminNotifyService,
   ) {}
 
   health() {
@@ -65,6 +106,7 @@ export class WealthService {
 
   async bootstrap(accountId: string) {
     const [
+      raw,
       account,
       banking,
       portfolio,
@@ -72,6 +114,7 @@ export class WealthService {
       documents,
       notifications,
     ] = await Promise.all([
+      this.account(accountId),
       this.getAccount(accountId),
       this.getBanking(accountId),
       this.portfolio(accountId),
@@ -84,6 +127,7 @@ export class WealthService {
         signedIn: true,
         passwordUpdated: account.passwordUpdated,
         role: account.role,
+        mfa: mfaStatus({ enrolled: Boolean(raw.mfaEnabled) }),
       },
       account,
       banking,
@@ -91,19 +135,24 @@ export class WealthService {
       transactions,
       documents,
       notifications,
+      kyc: {
+        status: raw.kycStatus ?? 'NOT_SUBMITTED',
+        submittedAt: raw.kycSubmittedAt?.toISOString() ?? '',
+        decidedAt: raw.kycDecidedAt?.toISOString() ?? '',
+        reason: raw.kycReason ?? '',
+      },
+      pendingRequests: transactions.filter((row) => row.status === 'Pending')
+        .length,
     };
   }
 
   async getAccount(accountId: string) {
     const account = await this.account(accountId);
-    const investments = await this.investments
-      .find({ accountId })
-      .select('currentValue profit')
-      .lean();
-    return this.presentAccount(account, investments);
+    const { valued } = await this.valuation(accountId);
+    return this.presentAccount(account, valued);
   }
 
-  async updateAccount(accountId: string, input: Partial<Account>) {
+  async updateAccount(accountId: string, input: Partial<Account>, ip = '') {
     const patch: Record<string, string> = {};
     const fields = [
       'title',
@@ -141,44 +190,54 @@ export class WealthService {
         throw new UnprocessableEntityException('Enter a valid date of birth.');
       }
     }
-    if (patch.email) {
-      patch.email = patch.email.toLowerCase();
-      if (!isEmail(patch.email))
-        throw new BadRequestException('Enter a valid email address.');
-      const taken = await this.accounts
-        .findOne({ email: patch.email, accountId: { $ne: accountId } })
-        .lean();
-      if (taken)
-        throw new BadRequestException(
-          'An account with that email already exists.',
-        );
-    }
+    const requestedEmail = patch.email;
+    delete patch.email;
     const before = await this.account(accountId);
-    try {
-      await this.accounts.updateOne({ accountId }, patch);
-    } catch (error) {
-      if (isDuplicateKey(error)) {
-        throw new BadRequestException(
-          'An account with that email already exists.',
-        );
+    if (requestedEmail && requestedEmail !== before.email) {
+      if (!isEmail(requestedEmail)) {
+        throw new BadRequestException('Enter a valid email address.');
       }
-      throw error;
     }
-    const after = await this.account(accountId);
-    await this.audits.create({
-      actorId: accountId,
-      action: 'CLIENT_UPDATED',
-      entityType: 'CLIENT',
-      entityId: accountId,
-      previousValue: this.profileSnapshot(before),
-      newValue: this.profileSnapshot(after),
-      ipAddress: '',
-      timestamp: new Date(),
-      description: 'Updated personal details',
-    });
+    if (Object.keys(patch).length > 0) {
+      try {
+        await this.accounts.updateOne({ accountId }, patch);
+      } catch (error) {
+        if (isDuplicateKey(error)) {
+          throw new BadRequestException(
+            'An account with that email already exists.',
+          );
+        }
+        throw error;
+      }
+      const after = await this.account(accountId);
+      await this.audits.create({
+        actorId: accountId,
+        action: 'CLIENT_UPDATED',
+        entityType: 'CLIENT',
+        entityId: accountId,
+        previousValue: this.profileSnapshot(before),
+        newValue: this.profileSnapshot(after),
+        ipAddress: ip,
+        timestamp: new Date(),
+        description: 'Updated personal details',
+      });
+    }
+    let emailStatus: 'unchanged' | 'verification-sent' = 'unchanged';
+    if (requestedEmail && requestedEmail !== before.email) {
+      const pending = await this.emailChanges.request(
+        accountId,
+        requestedEmail,
+        ip,
+      );
+      emailStatus = pending.pendingEmail ? 'verification-sent' : 'unchanged';
+    }
     return {
       status: 'Updated',
-      reference: 'Profile updated',
+      reference:
+        emailStatus === 'verification-sent'
+          ? 'Verification email sent. Your login email is unchanged until you confirm it.'
+          : 'Profile updated',
+      emailStatus,
       account: await this.getAccount(accountId),
     };
   }
@@ -241,19 +300,55 @@ export class WealthService {
 
   async portfolio(accountId: string) {
     const account = await this.account(accountId);
-    const investments = await this.investments.find({ accountId }).lean();
-    const summary = summarise(account.availableCash, investments);
+    const { investments, extras, valued } = await this.valuation(accountId);
+    const summary = summarise(account.availableCash, valued);
     const history = await this.transactions
       .find({ accountId })
       .select('sortKey balanceAfter')
       .lean();
     const mask = cashMask(account.accountId);
+    const lines = investments.map((item) =>
+      this.presentInvestment(item, summary),
+    );
+    const bondValue = roundMoney(
+      extras
+        .filter((item) => item.category === 'Fixed income')
+        .reduce((sum, item) => sum + item.currentValue, 0),
+    );
+    const stockValue = roundMoney(
+      extras
+        .filter((item) => item.category === 'Equities & funds')
+        .reduce((sum, item) => sum + item.currentValue, 0),
+    );
+    for (const line of lines) {
+      const added =
+        line.key === 'bonds'
+          ? bondValue
+          : line.key === 'trading'
+            ? stockValue
+            : 0;
+      if (!(added > 0)) continue;
+      line.currentValue = roundMoney(line.currentValue + added);
+      line.invested = roundMoney(line.invested + added);
+      const weights = holdingWeights(
+        line.currentValue,
+        summary.activelyInvested,
+        summary.currentBalance,
+      );
+      line.weight = weights.investedWeight;
+      line.portfolioShare = weights.portfolioShare;
+    }
     return {
       summary,
-      investments: investments.map((item) =>
-        this.presentInvestment(item, summary.currentBalance),
-      ),
-      allocation: buildAllocation(account.availableCash, investments),
+      investments: [
+        ...lines,
+        ...extras.map((item) => this.presentHolding(item, summary)),
+      ],
+      allocation: buildAllocation(account.availableCash, [
+        ...investments,
+        ...extras,
+      ]),
+      allocationScope: ALLOCATION_SCOPE,
       performance: buildPerformance(history),
       cashAccount: {
         label: `Cash account · GBP · ${mask}`,
@@ -295,6 +390,7 @@ export class WealthService {
   }
 
   async createDeposit(accountId: string, amount: number) {
+    await this.assertAdministrator(accountId);
     const value = this.parseAmount(amount);
     return this.withTransaction(async (session) => {
       const previous = await this.accounts.findOneAndUpdate(
@@ -376,6 +472,7 @@ export class WealthService {
   }
 
   async createWithdrawal(accountId: string, amount: number) {
+    await this.assertAdministrator(accountId);
     const value = this.parseAmount(amount);
     return this.withTransaction(async (session) => {
       const previous = await this.accounts.findOneAndUpdate(
@@ -478,6 +575,7 @@ export class WealthService {
   ) {
     const product = productByKey(key);
     if (!product) throw new NotFoundException('Account not found');
+    await this.assertAdministrator(accountId);
     const value = this.parseAmount(amount);
     return this.withTransaction(async (session) => {
       const investment = await this.investments
@@ -560,9 +658,9 @@ export class WealthService {
     const row = await this.documents.findOne({ accountId, slug }).lean();
     if (!row) throw new NotFoundException('Document not found');
     const account = await this.account(accountId);
-    const investments = await this.investments.find({ accountId }).lean();
-    const summary = summarise(account.availableCash, investments);
-    const presented = this.presentAccount(account, investments);
+    const { valued } = await this.valuation(accountId);
+    const summary = summarise(account.availableCash, valued);
+    const presented = this.presentAccount(account, valued);
     return {
       slug: row.slug,
       eyebrow: 'ACCOUNT DOCUMENT',
@@ -579,6 +677,112 @@ export class WealthService {
         'Prepared from the balances recorded on your account. These are your own records, not live market prices.',
       category: row.category,
       subtitle: row.subtitle,
+    };
+  }
+
+  /**
+   * A real PDF built from the balances and ledger on the account. `statement`
+   * is always available; any stored document slug also renders.
+   */
+  async statement(
+    accountId: string,
+    slug: string,
+  ): Promise<{ filename: string; bytes: Buffer }> {
+    const account = await this.account(accountId);
+    const stored =
+      slug === 'statement'
+        ? null
+        : await this.documents.findOne({ accountId, slug }).lean();
+    if (slug !== 'statement' && !stored) {
+      throw new NotFoundException('Document not found');
+    }
+    const { investments, extras, valued } = await this.valuation(accountId);
+    const rows = await this.transactions
+      .find({ accountId })
+      .sort({ sortKey: -1, createdAt: -1 })
+      .limit(200)
+      .lean();
+    const summary = summarise(account.availableCash, valued);
+    const presented = this.presentAccount(account, valued);
+    const generatedAt = new Date();
+    const input: StatementInput = {
+      title: stored?.title ?? 'Account statement',
+      period:
+        stored?.period ??
+        `All recorded activity to ${todayStamp(generatedAt).sortKey}`,
+      holder: presented.displayName,
+      accountId,
+      membership: account.membership,
+      baseCurrency: account.baseCurrency,
+      generatedAt,
+      summary,
+      holdings: [...investments, ...extras].map((item) => ({
+        name: item.name,
+        mask: item.mask,
+        invested: item.invested,
+        currentValue: item.currentValue,
+        profit: item.profit,
+      })),
+      transactions: rows.map((row) => ({
+        dateLabel: row.dateLabel,
+        sortKey: row.sortKey,
+        reference: row.reference,
+        title: row.title,
+        status: this.presentTransaction(row).status,
+        amount: row.amount,
+        balanceAfter: row.balanceAfter,
+      })),
+      disclaimer:
+        'Prepared from the balances recorded on your account. These are your own records, not live market prices.',
+    };
+    return {
+      filename: statementFileName(
+        stored?.slug ?? 'statement',
+        accountId,
+        generatedAt,
+      ),
+      bytes: statementPdf(input),
+    };
+  }
+
+  /** The client's own pending deposit, withdrawal, and allocation requests. */
+  async listRequests(accountId: string) {
+    const rows = await this.transactions
+      .find({ accountId, status: 'PENDING' })
+      .sort({ createdAt: -1 })
+      .lean();
+    return rows.map((row) => this.presentRequest(row));
+  }
+
+  /** Clients cannot open funding requests. An administrator records the movement. */
+  requestFunding(): never {
+    throw new ForbiddenException(CLIENT_LEDGER_FORBIDDEN);
+  }
+
+  /** Clients cannot ask for an allocation. An administrator records it. */
+  requestAllocation(): never {
+    throw new ForbiddenException(CLIENT_LEDGER_FORBIDDEN);
+  }
+
+  /** Clients cannot cancel a funding or allocation row. */
+  cancelRequest(): never {
+    throw new ForbiddenException(CLIENT_LEDGER_FORBIDDEN);
+  }
+
+  private presentRequest(row: Transaction) {
+    const created = (row as Transaction & { createdAt?: Date }).createdAt;
+    return {
+      reference: row.reference,
+      type: row.type,
+      title: row.title,
+      amount: Math.abs(row.amount),
+      direction: row.amount < 0 ? 'out' : 'in',
+      investment: row.investment,
+      relatedInvestmentId: row.relatedInvestmentId ?? '',
+      status: this.presentTransaction(row).status,
+      note: row.description ?? '',
+      requestedAt: created ? created.toISOString() : row.sortKey,
+      dateLabel: row.dateLabel,
     };
   }
 
@@ -611,6 +815,7 @@ export class WealthService {
     password: string,
     confirm: string,
     keepToken?: string,
+    ip = '',
   ) {
     if (password.length > 72) {
       throw new BadRequestException(
@@ -628,6 +833,24 @@ export class WealthService {
       { passwordHash, passwordUpdated: true },
     );
     await this.auth.revokeSessions(accountId, keepToken);
+    await this.audits.create({
+      actorId: accountId,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'CLIENT',
+      entityId: accountId,
+      previousValue: null,
+      newValue: { accountId },
+      ipAddress: ip,
+      timestamp: new Date(),
+      description:
+        'Password changed. Every other session for this account was signed out.',
+    });
+    await this.alerts.notify({
+      key: `password-${accountId}-${Date.now()}`,
+      title: 'Password changed',
+      body: `Account ${accountId} changed their password. Other sessions were signed out.`,
+      href: '/admin/clients',
+    });
     return { status: 'Updated', reference: 'Security updated' };
   }
 
@@ -705,12 +928,125 @@ export class WealthService {
     session?: ClientSession,
   ): Promise<number> {
     const account = await this.account(accountId, session);
-    const investments = await this.investments
-      .find({ accountId })
-      .select('currentValue profit')
-      .session(session ?? null)
+    const { valued } = await this.valuation(accountId, session);
+    return summarise(account.availableCash, valued).currentBalance;
+  }
+
+  /** Book investments plus named bond and stock holdings. */
+  private async valuation(accountId: string, session?: ClientSession) {
+    const investmentsQuery = this.investments.find({ accountId });
+    const bondQuery = this.bondHoldings.find({ accountId });
+    const stockQuery = this.stockHoldings.find({ accountId });
+    if (session) {
+      investmentsQuery.session(session);
+      bondQuery.session(session);
+      stockQuery.session(session);
+    }
+    const [investments, bondRows, stockRows] = await Promise.all([
+      investmentsQuery.lean(),
+      bondQuery.lean(),
+      stockQuery.lean(),
+    ]);
+    const bondIds = [...new Set(bondRows.map((row) => row.bondId))];
+    const stockIds = [...new Set(stockRows.map((row) => row.stockId))];
+    const [bondDocs, stockDocs] = await Promise.all([
+      bondIds.length
+        ? this.bonds.find({ bondId: { $in: bondIds } }).lean()
+        : [],
+      stockIds.length
+        ? this.stocks.find({ stockId: { $in: stockIds } }).lean()
+        : [],
+    ]);
+    const bondById = new Map(bondDocs.map((row) => [row.bondId, row]));
+    const stockById = new Map(stockDocs.map((row) => [row.stockId, row]));
+    const extras: HoldingLine[] = [
+      ...bondRows.flatMap((row) => {
+        const bond = bondById.get(row.bondId);
+        if (!bond || !(row.amount > 0)) return [];
+        return [
+          {
+            key: row.bondId,
+            name: bond.name,
+            category: 'Fixed income',
+            mask: bond.code,
+            invested: row.amount,
+            currentValue: row.amount,
+            profit: 0,
+            profitLabel: 'Recorded change',
+            status: row.status,
+          },
+        ];
+      }),
+      ...stockRows.flatMap((row) => {
+        const stock = stockById.get(row.stockId);
+        if (!stock || !(row.amount > 0)) return [];
+        return [
+          {
+            key: row.stockId,
+            name: stock.companyName,
+            category: 'Equities & funds',
+            mask: stock.symbol,
+            invested: row.amount,
+            currentValue: row.amount,
+            profit: 0,
+            profitLabel: 'Recorded change',
+            status: row.status,
+          },
+        ];
+      }),
+    ];
+    return {
+      investments,
+      extras,
+      valued: withHoldings(investments, [
+        ...bondRows.map((row) => ({
+          amount: bondById.has(row.bondId) ? row.amount : 0,
+        })),
+        ...stockRows.map((row) => ({
+          amount: stockById.has(row.stockId) ? row.amount : 0,
+        })),
+      ]),
+    };
+  }
+
+  private presentHolding(
+    item: HoldingLine,
+    summary: { activelyInvested: number; currentBalance: number },
+  ) {
+    const bucket = canonicalBucket(item);
+    const weights = holdingWeights(
+      item.currentValue,
+      summary.activelyInvested,
+      summary.currentBalance,
+    );
+    return {
+      key: item.key,
+      name: item.name,
+      category: item.category,
+      bucket: bucket.key,
+      bucketLabel: bucket.label,
+      mask: item.mask,
+      label: `${item.name} · ${item.mask}`,
+      accountLabel: `${item.name} · ${item.mask}`,
+      invested: item.invested,
+      currentValue: item.currentValue,
+      weight: weights.investedWeight,
+      portfolioShare: weights.portfolioShare,
+      profit: item.profit,
+      profitLabel: item.profitLabel,
+      status: item.status,
+    };
+  }
+
+  private async assertAdministrator(accountId: string) {
+    const account = await this.accounts
+      .findOne({ accountId })
+      .select('role')
       .lean();
-    return summarise(account.availableCash, investments).currentBalance;
+    if (!account) throw new NotFoundException('Account not found');
+    if (roleOf(account) !== 'ADMIN') {
+      throw new ForbiddenException(CLIENT_LEDGER_FORBIDDEN);
+    }
   }
 
   private async account(accountId: string, session?: ClientSession) {
@@ -814,6 +1150,7 @@ export class WealthService {
       shortName,
       initials,
       email: account.email,
+      pendingEmail: account.pendingEmail ?? '',
       homePhone: account.homePhone,
       mobilePhone: account.mobilePhone,
       countryCode: account.countryCode,
@@ -847,26 +1184,37 @@ export class WealthService {
     };
   }
 
-  private presentInvestment(item: Investment, portfolioTotal: number) {
+  private presentInvestment(
+    item: Investment,
+    summary: { activelyInvested: number; currentBalance: number },
+  ) {
+    const bucket = canonicalBucket(item);
     const short =
-      item.key === 'trading'
+      bucket.key === 'trading'
         ? 'Trading'
-        : item.key === 'bonds'
+        : bucket.key === 'bonds'
           ? 'Bonds'
-          : item.key === 'deposits'
+          : bucket.key === 'deposits'
             ? 'Term deposit'
             : item.name;
+    const weights = holdingWeights(
+      item.currentValue,
+      summary.activelyInvested,
+      summary.currentBalance,
+    );
     return {
       key: item.key,
       name: item.name,
       category: item.category,
+      bucket: bucket.key,
+      bucketLabel: bucket.label,
       mask: item.mask,
       label: `${short} · ${item.mask}`,
       accountLabel: `${short} · ${item.mask}`,
       invested: item.invested,
       currentValue: item.currentValue,
-      weight:
-        portfolioTotal > 0 ? (item.currentValue / portfolioTotal) * 100 : 0,
+      weight: weights.investedWeight,
+      portfolioShare: weights.portfolioShare,
       profit: item.profit,
       profitLabel: item.profitLabel,
       status: item.status,
@@ -874,24 +1222,34 @@ export class WealthService {
   }
 
   private presentTransaction(row: Transaction) {
+    const investment =
+      row.type === 'BOND_PURCHASE' || row.type === 'BOND_MATURITY'
+        ? 'Bond investments'
+        : (row.type === 'INVESTMENT_PURCHASE' ||
+              row.type === 'INVESTMENT_SALE') &&
+            row.relatedStockId
+          ? 'Trading account'
+          : row.investment;
     return {
       reference: row.reference,
       title: row.title,
       account: row.account,
-      investment: row.investment,
+      investment,
       dateLabel: row.dateLabel,
       status:
         row.status === 'COMPLETED'
           ? 'Completed'
           : row.status === 'PENDING'
             ? 'Pending'
-            : row.status === 'FAILED'
-              ? 'Failed'
-              : row.status === 'CANCELLED'
-                ? 'Cancelled'
-                : row.status === 'REVERSED'
-                  ? 'Reversed'
-                  : row.status,
+            : row.status === 'DRAFT'
+              ? 'Draft'
+              : row.status === 'FAILED'
+                ? 'Failed'
+                : row.status === 'CANCELLED'
+                  ? 'Cancelled'
+                  : row.status === 'REVERSED'
+                    ? 'Reversed'
+                    : row.status,
       amount: row.amount,
       method: row.method,
       icon: row.icon,

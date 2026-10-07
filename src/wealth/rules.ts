@@ -62,6 +62,7 @@ export const TRANSACTION_TYPES = [
 export type TransactionType = (typeof TRANSACTION_TYPES)[number];
 
 export const TRANSACTION_STATUSES = [
+  'DRAFT',
   'PENDING',
   'COMPLETED',
   'FAILED',
@@ -72,6 +73,7 @@ export const TRANSACTION_STATUSES = [
 export type TransactionStatus = (typeof TRANSACTION_STATUSES)[number];
 
 export const OPEN_TRANSACTION_STATUSES = [
+  'DRAFT',
   'PENDING',
   'COMPLETED',
   'FAILED',
@@ -79,6 +81,7 @@ export const OPEN_TRANSACTION_STATUSES = [
 ] as const;
 
 const TRANSACTION_NEXT: Record<string, readonly string[]> = {
+  DRAFT: ['PENDING', 'COMPLETED', 'FAILED', 'CANCELLED'],
   PENDING: ['COMPLETED', 'FAILED', 'CANCELLED'],
   COMPLETED: ['REVERSED'],
   Completed: ['REVERSED'],
@@ -86,6 +89,31 @@ const TRANSACTION_NEXT: Record<string, readonly string[]> = {
   CANCELLED: [],
   REVERSED: [],
 };
+
+export const CLIENT_LEDGER_FORBIDDEN =
+  'Clients cannot create or change funding, withdrawals, deposits, investments, or allocations. An administrator records those.';
+
+/** Why a completed funding or asset assignment must be refused. */
+export function assignmentBlockReason(account: {
+  status?: string;
+  kycStatus?: string;
+}): { code: 'ACCOUNT_NOT_ACTIVE' | 'KYC_REQUIRED'; message: string } | null {
+  if (account.status !== 'Active') {
+    return {
+      code: 'ACCOUNT_NOT_ACTIVE',
+      message:
+        'This client account is not active, so funds and assets cannot be assigned.',
+    };
+  }
+  const kyc = account.kycStatus || 'NOT_SUBMITTED';
+  if (kyc !== 'APPROVED') {
+    return {
+      code: 'KYC_REQUIRED',
+      message: `Identity verification must be approved before this client can receive funds or assets. Current status: ${kyc}.`,
+    };
+  }
+  return null;
+}
 
 export function canTransitionStatus(from: string, to: string): boolean {
   return (TRANSACTION_NEXT[from] ?? []).includes(to);

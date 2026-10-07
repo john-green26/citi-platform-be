@@ -8,6 +8,7 @@ import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { Connection, Model } from 'mongoose';
+import { SMTPServer } from 'smtp-server';
 import request from 'supertest';
 import { AppModule } from '../app.module';
 import { configureApp } from '../http-security';
@@ -48,15 +49,42 @@ describe('auth and ledger access', () => {
   let replSet: MongoMemoryReplSet;
   let app: INestApplication;
   let admin: Agent;
+  let smtp: SMTPServer;
   let clientSequence = 0;
+  const mails: { to: string; body: string }[] = [];
 
   before(
     async () => {
       replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+      smtp = new SMTPServer({
+        authOptional: true,
+        disabledCommands: ['STARTTLS', 'AUTH'],
+        onData(stream, session, callback) {
+          const chunks: Buffer[] = [];
+          stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+          stream.on('end', () => {
+            mails.push({
+              to: session.envelope.rcptTo.map((item) => item.address).join(','),
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+            callback();
+          });
+        },
+      });
+      await new Promise<void>((resolve) =>
+        smtp.listen(0, '127.0.0.1', resolve),
+      );
+      const address = smtp.server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
       process.env.MONGODB_URI = replSet.getUri('citi-wealth');
       process.env.ADMIN_EMAIL = ADMIN_EMAIL;
       process.env.ADMIN_PASSWORD = ADMIN_PASSWORD;
       process.env.NODE_ENV = 'test';
+      process.env.MAIL_HOST = '127.0.0.1';
+      process.env.MAIL_PORT = String(port);
+      process.env.MAIL_SECURE = 'false';
+      process.env.MAIL_FROM = 'desk@example.test';
+      process.env.APP_URL = 'https://portal.example.test';
       delete process.env.COOKIE_SECURE;
       delete process.env.COOKIE_SAMESITE;
 
@@ -78,6 +106,7 @@ describe('auth and ledger access', () => {
   after(async () => {
     await app?.close();
     await replSet?.stop();
+    await new Promise<void>((resolve) => smtp?.close(() => resolve()));
   });
 
   it('keeps health public and everything else signed in', async () => {
@@ -156,7 +185,7 @@ describe('auth and ledger access', () => {
     const adaAgent = request.agent(app.getHttpServer());
     await adaAgent
       .post('/api/auth/login')
-      .send({ email: ada.email, password: CLIENT_PASSWORD })
+      .send({ email: ada.email, password: ada.signInPassword })
       .expect(201);
 
     await adaAgent.get('/api/clients').expect(403);
@@ -190,6 +219,8 @@ describe('auth and ledger access', () => {
     assert.equal(text(renamedAccount, 'role'), 'CLIENT');
     assert.equal(text(renamedAccount, 'firstName'), 'Ada');
 
+    await approveKyc(ada.accountId);
+    await approveKyc(grace.accountId);
     await admin
       .post('/api/transactions')
       .send({
@@ -272,6 +303,7 @@ describe('auth and ledger access', () => {
 
   it('rejects a stock purchase that the inventory cannot cover', async () => {
     const client = await openClient('Stock Buyer');
+    await approveKyc(client.accountId);
     await admin
       .post('/api/transactions')
       .send({
@@ -331,6 +363,7 @@ describe('auth and ledger access', () => {
 
   it('will not record a bond as unsold while clients still hold it', async () => {
     const client = await openClient('Bond Holder');
+    await approveKyc(client.accountId);
     await admin
       .post('/api/transactions')
       .send({
@@ -377,6 +410,16 @@ describe('auth and ledger access', () => {
   it('refuses to move an investment onto another client', async () => {
     const owner = await openClient('Investment Owner');
     const other = await openClient('Investment Other');
+    await approveKyc(owner.accountId);
+    await admin
+      .post('/api/transactions')
+      .send({
+        clientId: owner.accountId,
+        type: 'DEPOSIT',
+        amount: 10,
+        status: 'COMPLETED',
+      })
+      .expect(201);
     const created = record(
       (
         await admin
@@ -402,7 +445,7 @@ describe('auth and ledger access', () => {
     const signedIn = request.agent(app.getHttpServer());
     await signedIn
       .post('/api/auth/login')
-      .send({ email: client.email, password: CLIENT_PASSWORD })
+      .send({ email: client.email, password: client.signInPassword })
       .expect(201);
     await admin
       .patch(`/api/clients/${client.accountId}`)
@@ -416,7 +459,7 @@ describe('auth and ledger access', () => {
     });
     await request(app.getHttpServer())
       .post('/api/auth/login')
-      .send({ email: client.email, password: CLIENT_PASSWORD })
+      .send({ email: client.email, password: client.signInPassword })
       .expect(401);
     await admin.get('/api/bootstrap').expect(200);
     await admin
@@ -425,7 +468,7 @@ describe('auth and ledger access', () => {
       .expect(200);
     await request(app.getHttpServer())
       .post('/api/auth/login')
-      .send({ email: client.email, password: CLIENT_PASSWORD })
+      .send({ email: client.email, password: client.signInPassword })
       .expect(201);
   });
 
@@ -435,11 +478,11 @@ describe('auth and ledger access', () => {
     const other = request.agent(app.getHttpServer());
     await current
       .post('/api/auth/login')
-      .send({ email: client.email, password: CLIENT_PASSWORD })
+      .send({ email: client.email, password: client.signInPassword })
       .expect(201);
     await other
       .post('/api/auth/login')
-      .send({ email: client.email, password: CLIENT_PASSWORD })
+      .send({ email: client.email, password: client.signInPassword })
       .expect(201);
     await current
       .post('/api/security/password')
@@ -452,6 +495,16 @@ describe('auth and ledger access', () => {
   it('returns one investment and keeps list rows pageable', async () => {
     const owner = await openClient('Investment Reader');
     const other = await openClient('Investment Stranger');
+    await approveKyc(owner.accountId);
+    await admin
+      .post('/api/transactions')
+      .send({
+        clientId: owner.accountId,
+        type: 'DEPOSIT',
+        amount: 18,
+        status: 'COMPLETED',
+      })
+      .expect(201);
     const created = record(
       (
         await admin
@@ -479,7 +532,7 @@ describe('auth and ledger access', () => {
     const ownerAgent = request.agent(app.getHttpServer());
     await ownerAgent
       .post('/api/auth/login')
-      .send({ email: owner.email, password: CLIENT_PASSWORD })
+      .send({ email: owner.email, password: owner.signInPassword })
       .expect(201);
     const own = record(
       (await ownerAgent.get(`/api/investments/${id}`).expect(200)).body,
@@ -490,7 +543,7 @@ describe('auth and ledger access', () => {
     const stranger = request.agent(app.getHttpServer());
     await stranger
       .post('/api/auth/login')
-      .send({ email: other.email, password: CLIENT_PASSWORD })
+      .send({ email: other.email, password: other.signInPassword })
       .expect(201);
     await stranger.get(`/api/investments/${id}`).expect(404);
     await admin.get('/api/investments/missing-investment').expect(404);
@@ -594,8 +647,18 @@ describe('auth and ledger access', () => {
     assert.equal(again?.availableCash, 1055);
   });
 
-  it('writes a book adjustment without changing available cash', async () => {
+  it('moves available cash when an investment amount changes', async () => {
     const client = await openClient('Book Client');
+    await approveKyc(client.accountId);
+    await admin
+      .post('/api/transactions')
+      .send({
+        clientId: client.accountId,
+        type: 'DEPOSIT',
+        amount: 100,
+        status: 'COMPLETED',
+      })
+      .expect(201);
     const created = record(
       (
         await admin
@@ -604,78 +667,62 @@ describe('auth and ledger access', () => {
             clientId: client.accountId,
             name: 'Book note',
             type: 'Note',
-            amount: 10,
+            amount: 40,
           })
           .expect(201)
       ).body,
       'investment',
     );
-    const before = record(
-      (await admin.get(`/api/clients/${client.accountId}`).expect(200)).body,
-      'before',
-    );
-    const cashBefore = amountOf(
-      record(before.client, 'client'),
-      'availableCash',
-    );
+    const investmentId = text(created, 'investmentId');
+    await expectHolding(client.accountId, investmentId, 60, 40);
+
     await admin
-      .patch(`/api/investments/${text(created, 'investmentId')}`)
-      .send({ amount: 25 })
+      .patch(`/api/investments/${investmentId}`)
+      .send({ amount: 70 })
       .expect(200);
-    const after = record(
-      (await admin.get(`/api/clients/${client.accountId}`).expect(200)).body,
-      'after',
+    await expectHolding(client.accountId, investmentId, 30, 70);
+    const increase = (await adjustmentRows(client.accountId)).find(
+      (row) => amountOf(row, 'amount') === -30,
     );
+    assert.ok(increase);
+
+    await admin
+      .patch(`/api/investments/${investmentId}`)
+      .send({ amount: 50 })
+      .expect(200);
+    await expectHolding(client.accountId, investmentId, 50, 50);
+    const afterDecrease = await adjustmentRows(client.accountId);
+    const decrease = afterDecrease.find(
+      (row) => amountOf(row, 'amount') === 20,
+    );
+    assert.ok(decrease);
+
+    const denied = await admin
+      .patch(`/api/investments/${investmentId}`)
+      .send({ amount: 200 });
+    assert.equal(denied.status, 422);
+    assert.equal(record(denied.body, 'denied').code, 'INSUFFICIENT_CASH');
+    await expectHolding(client.accountId, investmentId, 50, 50);
     assert.equal(
-      amountOf(record(after.client, 'client'), 'availableCash'),
-      cashBefore,
+      (await adjustmentRows(client.accountId)).length,
+      afterDecrease.length,
     );
-    const listed = record(
-      (
-        await admin
-          .get(`/api/transactions?clientId=${client.accountId}&limit=20`)
-          .expect(200)
-      ).body,
-      'ledger',
-    );
-    const items = listed.items;
-    assert.ok(Array.isArray(items));
-    const adjustment = items
-      .filter(isRecord)
-      .find((row) => text(row, 'type') === 'ADJUSTMENT');
-    assert.ok(adjustment);
-    assert.equal(amountOf(adjustment, 'amount'), 15);
-    const reversed = record(
-      (
-        await admin
-          .patch(`/api/transactions/${text(adjustment, 'reference')}`)
-          .send({ status: 'REVERSED', clientId: client.accountId })
-          .expect(200)
-      ).body,
-      'reversed adjustment',
-    );
-    assert.equal(text(reversed, 'status'), 'REVERSED');
-    const restored = record(
-      (await admin.get(`/api/clients/${client.accountId}`).expect(200)).body,
-      'restored',
-    );
-    assert.equal(
-      amountOf(record(restored.client, 'client'), 'availableCash'),
-      cashBefore,
-    );
-    const holdings = restored.investments;
-    assert.ok(Array.isArray(holdings));
-    const note = holdings
-      .filter(isRecord)
-      .find(
-        (row) => text(row, 'investmentId') === text(created, 'investmentId'),
-      );
-    assert.ok(note);
-    assert.equal(amountOf(note, 'amount'), 10);
+
+    await admin
+      .patch(`/api/transactions/${text(decrease, 'reference')}`)
+      .send({ status: 'REVERSED', clientId: client.accountId })
+      .expect(200);
+    await expectHolding(client.accountId, investmentId, 30, 70);
+    await admin
+      .patch(`/api/transactions/${text(increase, 'reference')}`)
+      .send({ status: 'REVERSED', clientId: client.accountId })
+      .expect(200);
+    await expectHolding(client.accountId, investmentId, 60, 40);
   });
 
   it('backfills a legacy transfer so reversal undoes the holding', async () => {
     const client = await openClient('Legacy Transfer');
+    await approveKyc(client.accountId);
     await admin
       .post('/api/transactions')
       .send({
@@ -793,7 +840,7 @@ describe('auth and ledger access', () => {
       const response = await admin.post('/api/clients').send({
         name: 'Atomic Open',
         email,
-        password: CLIENT_PASSWORD,
+        temporaryPassword: CLIENT_PASSWORD,
       });
       assert.notEqual(response.status, 201);
       const left = await accounts.findOne({ email }).lean();
@@ -847,7 +894,7 @@ describe('auth and ledger access', () => {
     const signedIn = request.agent(app.getHttpServer());
     await signedIn
       .post('/api/auth/login')
-      .send({ email: other.email, password: CLIENT_PASSWORD })
+      .send({ email: other.email, password: other.signInPassword })
       .expect(201);
     await admin
       .patch(`/api/clients/${other.accountId}`)
@@ -930,10 +977,11 @@ describe('auth and ledger access', () => {
       .patch(`/api/clients/${other.accountId}`)
       .send({ status: 'Suspended' })
       .expect(200);
+    // Reset needs an emailed token; an email alone cannot change a password.
     await request(app.getHttpServer())
       .post('/api/auth/reset-password')
       .send({ email: other.email })
-      .expect(404);
+      .expect(422);
   });
 
   it('lists other administrators and refuses a client', async () => {
@@ -964,7 +1012,7 @@ describe('auth and ledger access', () => {
     const signedIn = request.agent(app.getHttpServer());
     await signedIn
       .post('/api/auth/login')
-      .send({ email: client.email, password: CLIENT_PASSWORD })
+      .send({ email: client.email, password: client.signInPassword })
       .expect(201);
     await signedIn.get('/api/admins').expect(403);
 
@@ -982,12 +1030,62 @@ describe('auth and ledger access', () => {
     );
   });
 
+  async function expectHolding(
+    accountId: string,
+    investmentId: string,
+    cash: number,
+    amount: number,
+  ) {
+    const body = record(
+      (await admin.get(`/api/clients/${accountId}`).expect(200)).body,
+      'client',
+    );
+    const client = record(body.client, 'client');
+    assert.equal(amountOf(client, 'availableCash'), cash);
+    const note = (body.investments as Record<string, unknown>[]).find(
+      (row) => row.investmentId === investmentId,
+    );
+    assert.ok(note);
+    assert.equal(amountOf(note, 'amount'), amount);
+    const invested = (body.investments as Record<string, unknown>[]).reduce(
+      (sum, row) => sum + amountOf(row, 'currentValue'),
+      0,
+    );
+    assert.equal(
+      amountOf(record(client.summary, 'summary'), 'currentBalance'),
+      Math.round((cash + invested) * 100) / 100,
+    );
+  }
+
+  async function adjustmentRows(accountId: string) {
+    const listed = record(
+      (
+        await admin
+          .get(`/api/transactions?clientId=${accountId}&limit=20`)
+          .expect(200)
+      ).body,
+      'ledger',
+    );
+    const items = listed.items;
+    assert.ok(Array.isArray(items));
+    return items
+      .filter(isRecord)
+      .filter((row) => text(row, 'type') === 'ADJUSTMENT');
+  }
+
+  async function approveKyc(accountId: string) {
+    const connection = app.get<Connection>(getConnectionToken());
+    await connection
+      .collection('accounts')
+      .updateOne({ accountId }, { $set: { kycStatus: 'APPROVED' } });
+  }
+
   async function openClient(name: string) {
     clientSequence += 1;
     const email = `client.${clientSequence}@example.com`;
     const response = await admin
       .post('/api/clients')
-      .send({ name, email, password: CLIENT_PASSWORD })
+      .send({ name, email, temporaryPassword: CLIENT_PASSWORD })
       .expect(201);
     const body = record(response.body, 'opened account');
     return {
@@ -996,6 +1094,7 @@ describe('auth and ledger access', () => {
       role: text(body, 'role'),
       password: body.password,
       passwordHash: body.passwordHash,
+      signInPassword: CLIENT_PASSWORD,
     };
   }
 });

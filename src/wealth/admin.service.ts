@@ -3,23 +3,29 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  OnModuleInit,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, Model, type QueryFilter } from 'mongoose';
+import { AdminNotifyService } from '../auth/admin-notify.service';
 import { AuthService } from '../auth/auth.service';
 import { roleOf } from '../auth/roles';
+import { KycService } from './kyc.service';
 import {
   cashMask,
+  holdingWeights,
   productMask,
   PRODUCTS,
   roundMoney,
   summarise,
   todayStamp,
+  withHoldings,
 } from './figures';
 import { conflictFromDuplicate, pageWindow, parseDay, textField } from './http';
 import { penceToPounds } from './money';
 import {
+  assignmentBlockReason,
   canTransitionBond,
   canTransitionStatus,
   canTransitionStock,
@@ -80,7 +86,7 @@ const TITLES: Record<string, string> = {
 };
 
 @Injectable()
-export class AdminService {
+export class AdminService implements OnModuleInit {
   constructor(
     @InjectConnection() private readonly connection: Connection,
     private readonly auth: AuthService,
@@ -96,13 +102,19 @@ export class AdminService {
     @InjectModel(StockHolding.name)
     private readonly stockHoldings: Model<StockHolding>,
     @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
+    private readonly kyc: KycService,
+    private readonly alerts: AdminNotifyService,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    await this.repairUnappliedBondPurchases();
+  }
 
   createClient(actorId: string, dto: CreateClientDto, ip: string) {
     return this.auth.createClient({
       name: dto.name,
       email: dto.email,
-      password: dto.password,
+      temporaryPassword: dto.temporaryPassword,
       actorId,
       ip,
     });
@@ -114,6 +126,8 @@ export class AdminService {
       totalClients,
       cashRows,
       investedRows,
+      bondRows,
+      stockRows,
       totalInvestments,
       totalTransactions,
       pendingTransactions,
@@ -132,6 +146,12 @@ export class AdminService {
       this.investments.aggregate<{ value: number }>([
         { $group: { _id: null, value: { $sum: '$currentValue' } } },
       ]),
+      this.bondHoldings.aggregate<{ value: number }>([
+        { $group: { _id: null, value: { $sum: '$amount' } } },
+      ]),
+      this.stockHoldings.aggregate<{ value: number }>([
+        { $group: { _id: null, value: { $sum: '$amount' } } },
+      ]),
       this.investments.countDocuments(),
       this.transactions.countDocuments(),
       this.transactions.countDocuments({ status: 'PENDING' }),
@@ -148,7 +168,9 @@ export class AdminService {
     ]);
     const availableCash = roundMoney(penceToPounds(cashRows[0]?.cash ?? 0));
     const activelyInvested = roundMoney(
-      penceToPounds(investedRows[0]?.value ?? 0),
+      penceToPounds(investedRows[0]?.value ?? 0) +
+        penceToPounds(bondRows[0]?.value ?? 0) +
+        penceToPounds(stockRows[0]?.value ?? 0),
     );
     const names = await this.clientNames([
       ...recentTransactions.map((row) => row.accountId),
@@ -217,7 +239,11 @@ export class AdminService {
       .find({ accountId })
       .select('currentValue profit')
       .lean();
-    return this.presentClient(account, investments);
+    const assets = await this.assetHoldings(accountId);
+    return this.presentClient(
+      account,
+      withHoldings(investments, assets.amounts),
+    );
   }
 
   async setClientStatus(
@@ -331,27 +357,48 @@ export class AdminService {
     };
   }
 
+  /** 404 unless the id is a client account. Used before client-scoped reads. */
+  async getClientAccount(accountId: string) {
+    return this.requireClient(accountId);
+  }
+
   async getClient(accountId: string) {
     const account = await this.requireClient(accountId);
     const investments = await this.investments.find({ accountId }).lean();
-    const [transactions, bonds, stocks] = await Promise.all([
+    const assets = await this.assetHoldings(accountId);
+    const [transactions, kyc] = await Promise.all([
       this.transactions
         .find({ accountId })
         .sort({ createdAt: -1 })
         .limit(8)
         .lean(),
-      this.bondHoldings.find({ accountId }).lean(),
-      this.stockHoldings.find({ accountId }).lean(),
+      this.kyc.overview(accountId),
     ]);
     const names = await this.clientNames([accountId]);
     return {
-      client: this.presentClient(account, investments),
-      investments: investments.map((row) => this.presentInvestment(row)),
+      client: this.presentClient(
+        account,
+        withHoldings(investments, assets.amounts),
+      ),
+      investments: [
+        ...investments.map((row) => this.presentInvestment(row)),
+        ...assets.presented,
+      ],
       transactions: transactions.map((row) =>
         this.presentTransaction(row, names),
       ),
-      bonds: bonds.map((row) => this.presentBondHolding(row)),
-      stocks: stocks.map((row) => this.presentStockHolding(row)),
+      bonds: assets.bondRows.map((row) => this.presentBondHolding(row)),
+      stocks: assets.stockRows.map((row) => this.presentStockHolding(row)),
+      kyc,
+      submissions: kyc.documents.map((row) => ({
+        slug: row.documentId,
+        title: row.kindLabel,
+        subtitle: `${row.fileName} · ${row.status}`,
+        category: 'Verification',
+        period: row.uploadedAt,
+        status: row.status,
+        href: row.href,
+      })),
     };
   }
 
@@ -424,6 +471,7 @@ export class AdminService {
         false,
       );
       if (status === 'COMPLETED') {
+        await this.assertCanAssign(client);
         await this.applyEffect(session, client.accountId, effect, actorId);
       }
       const reference = await this.nextReference(
@@ -528,6 +576,7 @@ export class AdminService {
           );
         }
         if (dto.status === 'COMPLETED' && !row.applied) {
+          await this.assertCanAssign(owner);
           await this.applyEffect(
             session,
             row.accountId,
@@ -607,21 +656,31 @@ export class AdminService {
         .lean(),
       this.investments.countDocuments(filter),
     ]);
+    const accountId = admin ? query.clientId : actor.accountId;
+    const assets =
+      accountId && skip === 0 && !query.status && !query.q?.trim()
+        ? await this.assetHoldings(accountId)
+        : null;
     return {
-      items: rows.map((row) => this.presentInvestment(row)),
+      items: [
+        ...rows.map((row) => this.presentInvestment(row)),
+        ...(assets?.presented ?? []),
+      ],
       page,
       pageSize,
-      total,
+      total: total + (assets?.presented.length ?? 0),
     };
   }
 
   async getInvestment(actor: Account, id: string) {
     const admin = roleOf(actor) === 'ADMIN';
     const row = await this.findInvestment(
-      id,
+      this.productLookupId(id),
       admin ? undefined : actor.accountId,
     );
-    return this.presentInvestment(row.toObject());
+    const presented = this.presentInvestment(row.toObject());
+    if (row.key !== 'bonds' && row.key !== 'trading') return presented;
+    return this.presentProductAccount(row.toObject(), presented);
   }
 
   async createInvestment(
@@ -629,58 +688,117 @@ export class AdminService {
     dto: CreateInvestmentDto,
     ip: string,
   ) {
-    const client = await this.requireClient(dto.clientId);
     const investmentDate = parseDay(dto.investmentDate, 'an investment date');
     const maturityDate = parseDay(dto.maturityDate, 'a maturity date');
     this.assertDateOrder(investmentDate, maturityDate);
-    const key = publicId('inv');
     const amount = roundMoney(dto.amount);
+    if (!(amount >= 0)) {
+      throw new UnprocessableEntityException(
+        'Enter an amount of zero or more.',
+      );
+    }
     try {
-      const created = await this.investments.create({
-        accountId: client.accountId,
-        clientId: client.accountId,
-        key,
-        investmentId: key,
-        name: dto.name.trim(),
-        description: dto.description?.trim() ?? '',
-        category: dto.type.trim(),
-        type: dto.type.trim(),
-        mask: productMask(
-          client.accountId,
-          4000 + Math.floor(Math.random() * 5000),
-        ),
-        invested: amount,
-        currentValue: amount,
-        profit: roundMoney(dto.actualReturn ?? 0),
-        profitLabel: 'Recorded change',
-        status: dto.status ?? 'Active',
-        units: dto.units ?? 0,
-        purchasePrice: dto.purchasePrice ?? 0,
-        currentPrice: dto.currentPrice ?? 0,
-        investmentDate,
-        maturityDate,
-        expectedReturn: dto.expectedReturn ?? 0,
-        actualReturn: dto.actualReturn ?? 0,
-        currency: dto.currency ?? 'GBP',
-        createdBy: actorId,
-        updatedBy: actorId,
+      return await this.withTransaction(async (session) => {
+        const client = await this.requireClient(dto.clientId, session);
+        await this.assertCanAssign(client);
+        const key = publicId('inv');
+        let cashBefore = client.availableCash;
+        let reference = '';
+        if (amount > 0) {
+          const debited = await this.accounts.findOneAndUpdate(
+            {
+              accountId: client.accountId,
+              availableCash: { $gte: amount },
+            },
+            { $inc: { availableCash: -amount, nextTransferRef: 1 } },
+            { session, returnDocument: 'before' },
+          );
+          if (!debited) {
+            const message =
+              'The client does not have enough available cash for this investment.';
+            await this.notifyBlocked(client.accountId, message);
+            const fresh = await this.accounts
+              .findOne({ accountId: client.accountId })
+              .select('availableCash')
+              .session(session)
+              .lean();
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              code: 'INSUFFICIENT_CASH',
+              message,
+              availableCash: fresh?.availableCash ?? 0,
+            });
+          }
+          cashBefore = debited.availableCash;
+          reference = `TRF-${debited.nextTransferRef}`;
+        }
+        const [created] = await this.investments.create(
+          [
+            {
+              accountId: client.accountId,
+              clientId: client.accountId,
+              key,
+              investmentId: key,
+              name: dto.name.trim(),
+              description: dto.description?.trim() ?? '',
+              category: dto.type.trim(),
+              type: dto.type.trim(),
+              mask: productMask(
+                client.accountId,
+                4000 + Math.floor(Math.random() * 5000),
+              ),
+              invested: amount,
+              currentValue: amount,
+              profit: roundMoney(dto.actualReturn ?? 0),
+              profitLabel: 'Recorded change',
+              status: dto.status ?? 'Active',
+              units: dto.units ?? 0,
+              purchasePrice: dto.purchasePrice ?? 0,
+              currentPrice: dto.currentPrice ?? 0,
+              investmentDate,
+              maturityDate,
+              expectedReturn: dto.expectedReturn ?? 0,
+              actualReturn: dto.actualReturn ?? 0,
+              currency: dto.currency ?? 'GBP',
+              createdBy: actorId,
+              updatedBy: actorId,
+            },
+          ],
+          { session },
+        );
+        if (amount > 0 && reference) {
+          await this.recordInvestmentPurchase(
+            session,
+            actorId,
+            created,
+            amount,
+            reference,
+          );
+        }
+        const cashAfter = await this.accounts
+          .findOne({ accountId: client.accountId })
+          .select('availableCash')
+          .session(session)
+          .lean();
+        await this.writeAudit(session, {
+          actorId,
+          action: 'INVESTMENT_CREATED',
+          entityType: 'INVESTMENT',
+          entityId: key,
+          previousValue: { availableCash: cashBefore },
+          newValue: {
+            clientId: client.accountId,
+            name: created.name,
+            amount,
+            status: created.status,
+            availableCash: cashAfter?.availableCash ?? cashBefore,
+            reference,
+          },
+          ip,
+          description: `Created investment ${created.name} for client ${client.accountId}`,
+        });
+        return this.presentInvestment(created.toObject());
       });
-      await this.writeAudit(null, {
-        actorId,
-        action: 'INVESTMENT_CREATED',
-        entityType: 'INVESTMENT',
-        entityId: key,
-        previousValue: null,
-        newValue: {
-          clientId: client.accountId,
-          name: created.name,
-          amount,
-          status: created.status,
-        },
-        ip,
-        description: `Created investment ${created.name} for client ${client.accountId}`,
-      });
-      return this.presentInvestment(created.toObject());
     } catch (error) {
       conflictFromDuplicate(
         error,
@@ -1290,10 +1408,11 @@ export class AdminService {
       row.method === BOOK_ADJUSTMENT &&
       row.relatedInvestmentId
     ) {
+      // `amount` is the signed cash movement. The holding moves the other way.
       return {
-        cash: 0,
+        cash,
         investmentKey: row.relatedInvestmentId,
-        investmentDelta: cash,
+        investmentDelta: roundMoney(-cash),
       };
     }
     const units = row.units ?? 0;
@@ -1355,9 +1474,14 @@ export class AdminService {
         { session, returnDocument: 'after' },
       );
       if (!updated) {
-        throw new UnprocessableEntityException(
-          'The client does not have enough available cash for this transaction.',
-        );
+        const message =
+          'The client does not have enough available cash for this transaction.';
+        await this.notifyBlocked(clientId, message);
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          code: 'INSUFFICIENT_CASH',
+          message,
+        });
       }
     } else if (cash > 0) {
       const updated = await this.accounts.findOneAndUpdate(
@@ -1586,7 +1710,220 @@ export class AdminService {
       .select('currentValue profit')
       .session(session)
       .lean();
-    return summarise(account.availableCash, investments).currentBalance;
+    const assets = await this.assetHoldings(accountId, session);
+    return summarise(
+      account.availableCash,
+      withHoldings(investments, assets.amounts),
+    ).currentBalance;
+  }
+
+  /**
+   * Completed bond purchases that were stored without moving cash or creating
+   * a holding. Rows with no bond id are left alone.
+   */
+  async repairUnappliedBondPurchases(): Promise<number> {
+    const rows = await this.transactions
+      .find({
+        type: 'BOND_PURCHASE',
+        status: { $in: ['COMPLETED', 'Completed'] },
+        applied: { $ne: true },
+        relatedBondId: { $nin: [null, ''] },
+      })
+      .sort({ createdAt: 1 })
+      .lean();
+    let repaired = 0;
+    for (const candidate of rows) {
+      if (!candidate.relatedBondId) continue;
+      try {
+        const applied = await this.withTransaction(async (session) => {
+          const row = await this.transactions
+            .findOne({
+              _id: candidate._id,
+              applied: { $ne: true },
+              relatedBondId: candidate.relatedBondId,
+            })
+            .session(session);
+          if (!row?.relatedBondId) return false;
+          const bond = await this.bonds
+            .findOne({ bondId: row.relatedBondId })
+            .session(session);
+          if (!bond) return false;
+          const cashOut = roundMoney(Math.abs(row.amount));
+          const units =
+            row.units > 0
+              ? row.units
+              : bond.faceValue > 0
+                ? roundUnits(cashOut / bond.faceValue)
+                : 0;
+          if (!(cashOut > 0) || !(units > 0)) return false;
+          const debited = await this.accounts.findOneAndUpdate(
+            {
+              accountId: row.accountId,
+              availableCash: { $gte: cashOut },
+            },
+            { $inc: { availableCash: -cashOut } },
+            { session, returnDocument: 'after' },
+          );
+          if (!debited) return false;
+          await this.bonds.updateOne(
+            { bondId: bond.bondId, remainingUnits: { $gte: units } },
+            { $inc: { remainingUnits: -units } },
+            { session },
+          );
+          const existing = await this.bondHoldings
+            .findOne({ accountId: row.accountId, bondId: bond.bondId })
+            .session(session);
+          if (existing) {
+            existing.units = roundUnits(existing.units + units);
+            existing.amount = roundMoney(existing.amount + cashOut);
+            existing.status = 'ACTIVE';
+            await existing.save({ session });
+          } else {
+            await this.bondHoldings.create(
+              [
+                {
+                  holdingId: publicId('hld'),
+                  accountId: row.accountId,
+                  clientId: row.clientId || row.accountId,
+                  bondId: bond.bondId,
+                  units,
+                  amount: cashOut,
+                  purchasePrice: bond.faceValue,
+                  status: 'ACTIVE',
+                  createdBy: row.createdBy || 'system',
+                },
+              ],
+              { session },
+            );
+          }
+          row.applied = true;
+          row.balanceAfter = await this.balanceOf(session, row.accountId);
+          await row.save({ session });
+          await this.writeAudit(session, {
+            actorId: 'system',
+            action: 'TRANSACTION_UPDATED',
+            entityType: 'TRANSACTION',
+            entityId: row.reference,
+            previousValue: { applied: false, amount: cashOut },
+            newValue: {
+              applied: true,
+              clientId: row.accountId,
+              bondId: bond.bondId,
+              amount: cashOut,
+              units,
+            },
+            ip: '',
+            description: `Applied bond purchase ${row.reference} that had been saved without moving cash`,
+          });
+          return true;
+        });
+        if (applied) repaired += 1;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'repair error';
+        console.error(
+          `Bond purchase ${candidate.reference} was not applied: ${detail}`,
+        );
+      }
+    }
+    return repaired;
+  }
+
+  private async assetHoldings(accountId: string, session?: ClientSession) {
+    const bondQuery = this.bondHoldings.find({ accountId });
+    const stockQuery = this.stockHoldings.find({ accountId });
+    if (session) {
+      bondQuery.session(session);
+      stockQuery.session(session);
+    }
+    const [bondRows, stockRows] = await Promise.all([
+      bondQuery.lean(),
+      stockQuery.lean(),
+    ]);
+    const bondIds = [...new Set(bondRows.map((row) => row.bondId))];
+    const stockIds = [...new Set(stockRows.map((row) => row.stockId))];
+    const [bondDocs, stockDocs] = await Promise.all([
+      bondIds.length
+        ? this.bonds.find({ bondId: { $in: bondIds } }).lean()
+        : [],
+      stockIds.length
+        ? this.stocks.find({ stockId: { $in: stockIds } }).lean()
+        : [],
+    ]);
+    const bondById = new Map(bondDocs.map((row) => [row.bondId, row]));
+    const stockById = new Map(stockDocs.map((row) => [row.stockId, row]));
+    const presented = [
+      ...bondRows.flatMap((row) => {
+        const bond = bondById.get(row.bondId);
+        if (!bond || !(row.amount > 0)) return [];
+        return [
+          {
+            investmentId: row.holdingId,
+            key: row.bondId,
+            clientId: row.clientId || row.accountId,
+            name: bond.name,
+            description: bond.description ?? '',
+            type: 'Bond',
+            category: 'Fixed income',
+            amount: row.amount,
+            invested: row.amount,
+            currentValue: row.amount,
+            units: row.units,
+            purchasePrice: row.purchasePrice,
+            currentPrice: bond.faceValue,
+            investmentDate: '',
+            maturityDate: bond.maturityDate ?? '',
+            status: row.status,
+            expectedReturn: 0,
+            actualReturn: 0,
+            currency: bond.currency || 'GBP',
+            createdBy: row.createdBy ?? '',
+            updatedBy: '',
+          },
+        ];
+      }),
+      ...stockRows.flatMap((row) => {
+        const stock = stockById.get(row.stockId);
+        if (!stock || !(row.amount > 0)) return [];
+        return [
+          {
+            investmentId: row.holdingId,
+            key: row.stockId,
+            clientId: row.clientId || row.accountId,
+            name: stock.companyName,
+            description: stock.description ?? '',
+            type: 'Stock',
+            category: 'Equities & funds',
+            amount: row.amount,
+            invested: row.amount,
+            currentValue: row.amount,
+            units: row.units,
+            purchasePrice: row.purchasePrice,
+            currentPrice: stock.currentPrice,
+            investmentDate: '',
+            maturityDate: '',
+            status: row.status,
+            expectedReturn: 0,
+            actualReturn: 0,
+            currency: stock.currency || 'GBP',
+            createdBy: row.createdBy ?? '',
+            updatedBy: '',
+          },
+        ];
+      }),
+    ];
+    return {
+      bondRows,
+      stockRows,
+      presented,
+      amounts: [
+        ...bondRows.map((row) => ({
+          amount: bondById.has(row.bondId) ? row.amount : 0,
+        })),
+        ...stockRows.map((row) => ({
+          amount: stockById.has(row.stockId) ? row.amount : 0,
+        })),
+      ],
+    };
   }
 
   private async requireClient(accountId: string, session?: ClientSession) {
@@ -1595,6 +1932,86 @@ export class AdminService {
     const client = await query;
     if (!client) throw new NotFoundException('Client not found');
     return client;
+  }
+
+  /** `BONDS` is the same product account as `bonds`. */
+  private productLookupId(id: string): string {
+    const value = id.trim().toLowerCase();
+    if (value === 'bonds' || value === 'trading' || value === 'deposits') {
+      return value;
+    }
+    return id;
+  }
+
+  /**
+   * The bonds and trading product accounts show the client's holdings, not
+   * only the empty book row. Cash and term deposits are unchanged.
+   */
+  private async presentProductAccount(
+    row: Investment,
+    presented: ReturnType<AdminService['presentInvestment']>,
+  ) {
+    const assets = await this.assetHoldings(row.accountId);
+    const holdings = row.key === 'bonds' ? assets.bondRows : assets.stockRows;
+    const holdingValue = roundMoney(
+      holdings.reduce(
+        (sum, item) => sum + (item.amount > 0 ? item.amount : 0),
+        0,
+      ),
+    );
+    const currentValue = roundMoney(row.currentValue + holdingValue);
+    const invested = roundMoney(row.invested + holdingValue);
+    const investments = await this.investments
+      .find({ accountId: row.accountId })
+      .select('currentValue profit')
+      .lean();
+    const account = await this.accounts
+      .findOne({ accountId: row.accountId })
+      .select('availableCash')
+      .lean();
+    const summary = summarise(
+      account?.availableCash ?? 0,
+      withHoldings(investments, assets.amounts),
+    );
+    const weights = holdingWeights(
+      currentValue,
+      summary.activelyInvested,
+      summary.currentBalance,
+    );
+    const types =
+      row.key === 'bonds'
+        ? ['BOND_PURCHASE', 'BOND_MATURITY']
+        : ['INVESTMENT_PURCHASE', 'INVESTMENT_SALE'];
+    const filter: QueryFilter<Transaction> = {
+      accountId: row.accountId,
+      type: { $in: types },
+      status: { $in: ['COMPLETED', 'Completed'] },
+    };
+    if (row.key === 'trading') {
+      filter.relatedStockId = { $nin: [null, ''] };
+    }
+    const rows = await this.transactions
+      .find(filter)
+      .sort({ sortKey: -1, createdAt: -1 })
+      .limit(50)
+      .lean();
+    return {
+      ...presented,
+      amount: currentValue,
+      invested,
+      currentValue,
+      weight: weights.investedWeight,
+      portfolioShare: weights.portfolioShare,
+      activity: rows.map((item) => ({
+        reference: item.reference,
+        title: item.title,
+        dateLabel: item.dateLabel,
+        amount: item.amount,
+        status: item.status === 'Completed' ? 'COMPLETED' : item.status,
+        investment: row.name,
+        type: item.type,
+      })),
+    };
   }
 
   private async findInvestment(
@@ -1888,6 +2305,95 @@ export class AdminService {
     };
   }
 
+  private async assertCanAssign(account: {
+    accountId: string;
+    status?: string;
+    kycStatus?: string;
+  }) {
+    const block = assignmentBlockReason(account);
+    if (!block) return;
+    await this.notifyBlocked(account.accountId, block.message);
+    throw new UnprocessableEntityException({
+      statusCode: 422,
+      code: block.code,
+      message: block.message,
+    });
+  }
+
+  private async notifyBlocked(clientId: string, message: string) {
+    await this.alerts.notify({
+      key: `blocked-${clientId}-${Date.now()}-${randomBytes(3).toString('hex')}`,
+      title: 'Assignment blocked',
+      body: `An assignment for client ${clientId} was blocked. ${message}`,
+      href: '/admin/clients',
+    });
+  }
+
+  /** Cash leaves the client and a completed purchase row is stored with the holding. */
+  private async recordInvestmentPurchase(
+    session: ClientSession,
+    actorId: string,
+    row: Investment,
+    amount: number,
+    reference: string,
+  ) {
+    const balanceAfter = await this.balanceOf(session, row.accountId);
+    const stamp = todayStamp();
+    const mask = cashMask(row.accountId);
+    await this.transactions.create(
+      [
+        {
+          accountId: row.accountId,
+          clientId: row.clientId || row.accountId,
+          reference,
+          transactionId: reference,
+          title: 'Investment purchase',
+          account: `Cash · ${mask}`,
+          investment: row.name,
+          dateLabel: stamp.dateLabel,
+          sortKey: stamp.sortKey,
+          status: 'COMPLETED',
+          amount: roundMoney(-amount),
+          balanceAfter,
+          method: 'Administrator',
+          icon: 'chart',
+          recent: true,
+          deposit: false,
+          funding: true,
+          type: 'INVESTMENT_PURCHASE',
+          currency: row.currency || 'GBP',
+          description: `Allocated ${amount} from available cash to ${row.name}.`,
+          notes: '',
+          createdBy: actorId,
+          updatedBy: actorId,
+          relatedInvestmentId: row.key,
+          applied: true,
+        },
+      ],
+      { session },
+    );
+    await this.writeAudit(session, {
+      actorId,
+      action: 'TRANSACTION_CREATED',
+      entityType: 'TRANSACTION',
+      entityId: reference,
+      previousValue: null,
+      newValue: {
+        clientId: row.accountId,
+        type: 'INVESTMENT_PURCHASE',
+        amount: roundMoney(-amount),
+        status: 'COMPLETED',
+        investmentId: row.key,
+      },
+      ip: '',
+      description: `Investment purchase ${reference} for client ${row.accountId}`,
+    });
+  }
+
+  /**
+   * Moves available cash by the opposite of the holding change and stores that
+   * as a completed ledger row. Reversal applies the inverse of this row.
+   */
   private async recordBookAdjustment(
     session: ClientSession,
     actorId: string,
@@ -1895,10 +2401,42 @@ export class AdminService {
     bookDelta: number,
     previousAmount: number,
   ) {
+    const cashDelta = roundMoney(-bookDelta);
+    if (bookDelta > 0) {
+      const debited = await this.accounts.findOneAndUpdate(
+        { accountId: row.accountId, availableCash: { $gte: bookDelta } },
+        { $inc: { availableCash: cashDelta } },
+        { session, returnDocument: 'after' },
+      );
+      if (!debited) {
+        const message =
+          'The client does not have enough available cash for this investment.';
+        await this.notifyBlocked(row.accountId, message);
+        const fresh = await this.accounts
+          .findOne({ accountId: row.accountId })
+          .select('availableCash')
+          .session(session)
+          .lean();
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          code: 'INSUFFICIENT_CASH',
+          message,
+          availableCash: fresh?.availableCash ?? 0,
+        });
+      }
+    } else {
+      const credited = await this.accounts.findOneAndUpdate(
+        { accountId: row.accountId },
+        { $inc: { availableCash: cashDelta } },
+        { session, returnDocument: 'after' },
+      );
+      if (!credited) throw new NotFoundException('Client not found');
+    }
     const reference = `ADJ-${randomBytes(4).toString('hex').toUpperCase()}`;
     const balanceAfter = await this.balanceOf(session, row.accountId);
     const stamp = todayStamp();
     const mask = cashMask(row.accountId);
+    const nextAmount = roundMoney(previousAmount + bookDelta);
     await this.transactions.create(
       [
         {
@@ -1912,16 +2450,16 @@ export class AdminService {
           dateLabel: stamp.dateLabel,
           sortKey: stamp.sortKey,
           status: 'COMPLETED',
-          amount: bookDelta,
+          amount: cashDelta,
           balanceAfter,
           method: BOOK_ADJUSTMENT,
           icon: 'chart',
           recent: true,
           deposit: false,
-          funding: false,
+          funding: true,
           type: 'ADJUSTMENT',
           currency: row.currency || 'GBP',
-          description: `Recorded value of ${row.name} set from ${previousAmount} to ${roundMoney(previousAmount + bookDelta)}. Available cash was not changed.`,
+          description: `Recorded value of ${row.name} set from ${previousAmount} to ${nextAmount}. Available cash changed by ${cashDelta}.`,
           notes: '',
           createdBy: actorId,
           updatedBy: actorId,
@@ -1931,6 +2469,23 @@ export class AdminService {
       ],
       { session },
     );
+    await this.writeAudit(session, {
+      actorId,
+      action: 'TRANSACTION_CREATED',
+      entityType: 'TRANSACTION',
+      entityId: reference,
+      previousValue: { amount: previousAmount },
+      newValue: {
+        clientId: row.accountId,
+        type: 'ADJUSTMENT',
+        amount: cashDelta,
+        holdingDelta: bookDelta,
+        status: 'COMPLETED',
+        investmentId: row.key,
+      },
+      ip: '',
+      description: `Investment amount change ${reference} for client ${row.accountId}`,
+    });
   }
 
   private async touchAdminLock(session: ClientSession) {

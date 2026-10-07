@@ -1,4 +1,5 @@
 import {
+  assignmentBlockReason,
   canTransitionBond,
   canTransitionStatus,
   canTransitionStock,
@@ -27,9 +28,15 @@ describe('password rules', () => {
   });
 
   it('allows only forward transaction, bond, and stock status changes', () => {
+    expect(canTransitionStatus('DRAFT', 'PENDING')).toBe(true);
+    expect(canTransitionStatus('DRAFT', 'COMPLETED')).toBe(true);
+    expect(canTransitionStatus('DRAFT', 'REVERSED')).toBe(false);
     expect(canTransitionStatus('PENDING', 'COMPLETED')).toBe(true);
+    expect(canTransitionStatus('PENDING', 'DRAFT')).toBe(false);
     expect(canTransitionStatus('COMPLETED', 'PENDING')).toBe(false);
     expect(canTransitionStatus('COMPLETED', 'REVERSED')).toBe(true);
+    expect(canTransitionStatus('FAILED', 'COMPLETED')).toBe(false);
+    expect(canTransitionStatus('CANCELLED', 'PENDING')).toBe(false);
     expect(canTransitionStatus('REVERSED', 'COMPLETED')).toBe(false);
     expect(canTransitionBond('DRAFT', 'ACTIVE')).toBe(true);
     expect(canTransitionBond('CLOSED', 'ACTIVE')).toBe(false);
@@ -62,5 +69,30 @@ describe('password rules', () => {
     );
     expect(suspensionBlockReason({ ...base, targetIsAdmin: false })).toBeNull();
     expect(suspensionBlockReason({ ...base, nextStatus: 'Active' })).toBeNull();
+  });
+
+  it('requires approved KYC and an active client before funds or assets move', () => {
+    expect(
+      assignmentBlockReason({ status: 'Active', kycStatus: 'APPROVED' }),
+    ).toBeNull();
+    expect(
+      assignmentBlockReason({ status: 'Active', kycStatus: 'NOT_SUBMITTED' })
+        ?.code,
+    ).toBe('KYC_REQUIRED');
+    expect(
+      assignmentBlockReason({ status: 'Active', kycStatus: 'PENDING' })
+        ?.message,
+    ).toMatch(/PENDING/);
+    expect(
+      assignmentBlockReason({ status: 'Active', kycStatus: 'REJECTED' })?.code,
+    ).toBe('KYC_REQUIRED');
+    expect(
+      assignmentBlockReason({ status: 'Suspended', kycStatus: 'APPROVED' })
+        ?.code,
+    ).toBe('ACCOUNT_NOT_ACTIVE');
+    expect(
+      assignmentBlockReason({ status: 'Inactive', kycStatus: 'APPROVED' })
+        ?.code,
+    ).toBe('ACCOUNT_NOT_ACTIVE');
   });
 });

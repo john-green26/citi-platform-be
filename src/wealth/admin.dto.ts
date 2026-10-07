@@ -1,4 +1,5 @@
 import {
+  IsDefined,
   IsEmail,
   IsIn,
   IsNumber,
@@ -30,10 +31,12 @@ export class CreateClientDto {
   @IsEmail()
   email!: string;
 
-  @IsString()
-  @MinLength(8)
-  @MaxLength(72)
-  password!: string;
+  @IsDefined({ message: 'Enter a temporary password.' })
+  @IsString({ message: 'Enter a temporary password.' })
+  @MaxLength(72, {
+    message: 'Use a temporary password of 72 characters or fewer.',
+  })
+  temporaryPassword!: string;
 }
 
 export class ListQueryDto {

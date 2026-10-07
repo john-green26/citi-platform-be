@@ -10,6 +10,10 @@ export class Account {
   @Prop({ required: true, unique: true })
   email!: string;
 
+  /** New login address. It does not replace `email` until the token is confirmed. */
+  @Prop({ default: '' })
+  pendingEmail!: string;
+
   @Prop({ required: true, select: false })
   passwordHash!: string;
 
@@ -86,6 +90,43 @@ export class Account {
 
   @Prop({ required: true, default: 1001 })
   nextTransferRef!: number;
+
+  @Prop({ required: true, default: false })
+  mfaEnabled!: boolean;
+
+  /** Confirmed authenticator secret. Only this one is checked at sign-in. */
+  @Prop({ default: '', select: false })
+  mfaSecret!: string;
+
+  /** Secret shown during enrolment. Never used to sign in. */
+  @Prop({ default: '', select: false })
+  mfaPendingSecret!: string;
+
+  @Prop()
+  mfaEnrolledAt?: Date;
+
+  /** Last accepted TOTP step, so one code cannot be replayed. */
+  @Prop({ default: -1 })
+  mfaLastStep!: number;
+
+  @Prop({
+    required: true,
+    default: 'NOT_SUBMITTED',
+    enum: ['NOT_SUBMITTED', 'PENDING', 'APPROVED', 'REJECTED'],
+  })
+  kycStatus!: 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
+  @Prop()
+  kycSubmittedAt?: Date;
+
+  @Prop()
+  kycDecidedAt?: Date;
+
+  @Prop({ default: '' })
+  kycDecidedBy!: string;
+
+  @Prop({ default: '' })
+  kycReason!: string;
 }
 
 export type AccountDocument = HydratedDocument<Account>;
@@ -110,6 +151,72 @@ export class Session {
 export type SessionDocument = HydratedDocument<Session>;
 export const SessionSchema = SchemaFactory.createForClass(Session);
 SessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+/** One emailed reset link. The raw token is only ever in the email. */
+@Schema({ collection: 'password_resets', timestamps: true })
+export class PasswordReset {
+  @Prop({ required: true, unique: true })
+  tokenHash!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true })
+  expiresAt!: Date;
+
+  @Prop({ type: Date, default: null })
+  usedAt!: Date | null;
+
+  @Prop({ default: '' })
+  requestIp!: string;
+}
+
+export type PasswordResetDocument = HydratedDocument<PasswordReset>;
+export const PasswordResetSchema = SchemaFactory.createForClass(PasswordReset);
+PasswordResetSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+/** Confirms a new login email. The raw token is only ever in the email. */
+@Schema({ collection: 'email_changes', timestamps: true })
+export class EmailChange {
+  @Prop({ required: true, unique: true })
+  tokenHash!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true })
+  email!: string;
+
+  @Prop({ required: true })
+  expiresAt!: Date;
+
+  @Prop({ type: Date, default: null })
+  usedAt!: Date | null;
+
+  @Prop({ default: '' })
+  requestIp!: string;
+}
+
+export type EmailChangeDocument = HydratedDocument<EmailChange>;
+export const EmailChangeSchema = SchemaFactory.createForClass(EmailChange);
+EmailChangeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+/** Password accepted, authenticator code still outstanding. */
+@Schema({ collection: 'mfa_challenges' })
+export class MfaChallenge {
+  @Prop({ required: true, unique: true })
+  token!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true })
+  expiresAt!: Date;
+}
+
+export type MfaChallengeDocument = HydratedDocument<MfaChallenge>;
+export const MfaChallengeSchema = SchemaFactory.createForClass(MfaChallenge);
+MfaChallengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 @Schema({ collection: 'banking' })
 export class Banking {
@@ -335,6 +442,67 @@ export const AccountDocumentSchema = SchemaFactory.createForClass(
   AccountDocumentRecord,
 );
 AccountDocumentSchema.index({ accountId: 1, slug: 1 }, { unique: true });
+
+export const KYC_KINDS = [
+  'PASSPORT',
+  'DRIVING_LICENCE',
+  'NATIONAL_ID',
+  'PROOF_OF_ADDRESS',
+] as const;
+export type KycKind = (typeof KYC_KINDS)[number];
+
+export const KYC_DECISIONS = ['APPROVED', 'REJECTED'] as const;
+export type KycDecision = (typeof KYC_DECISIONS)[number];
+
+/** An identity file a client uploaded. The bytes live on disk under KYC_STORAGE_DIR. */
+@Schema({ collection: 'kyc_documents', timestamps: true })
+export class KycDocument {
+  @Prop({ required: true, unique: true })
+  documentId!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true, enum: [...KYC_KINDS] })
+  kind!: KycKind;
+
+  @Prop({ required: true })
+  originalName!: string;
+
+  @Prop({ required: true })
+  mimeType!: string;
+
+  @Prop({ required: true })
+  size!: number;
+
+  @Prop({ required: true })
+  sha256!: string;
+
+  /** File name inside the storage directory, never a client-supplied path. */
+  @Prop({ required: true })
+  storedName!: string;
+
+  @Prop({
+    required: true,
+    default: 'PENDING',
+    enum: ['PENDING', 'APPROVED', 'REJECTED'],
+    index: true,
+  })
+  status!: 'PENDING' | 'APPROVED' | 'REJECTED';
+
+  @Prop({ default: '' })
+  reason!: string;
+
+  @Prop({ default: '' })
+  decidedBy!: string;
+
+  @Prop()
+  decidedAt?: Date;
+}
+
+export type KycDocumentDocument = HydratedDocument<KycDocument>;
+export const KycDocumentSchema = SchemaFactory.createForClass(KycDocument);
+KycDocumentSchema.index({ accountId: 1, createdAt: -1 });
 
 @Schema({ collection: 'notifications', timestamps: true })
 export class Notification {

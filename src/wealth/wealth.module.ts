@@ -3,6 +3,8 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
+import { KycController } from './kyc.controller';
+import { KycService } from './kyc.service';
 import {
   Account,
   AccountDocumentRecord,
@@ -18,6 +20,8 @@ import {
   BondSchema,
   Investment,
   InvestmentSchema,
+  KycDocument,
+  KycDocumentSchema,
   Notification,
   NotificationSchema,
   Stock,
@@ -45,9 +49,10 @@ import { WealthService } from './wealth.service';
       { name: Stock.name, schema: StockSchema },
       { name: StockHolding.name, schema: StockHoldingSchema },
       { name: AuditLog.name, schema: AuditLogSchema },
+      { name: KycDocument.name, schema: KycDocumentSchema },
     ]),
   ],
-  controllers: [WealthController, AdminController],
-  providers: [WealthService, AdminService],
+  controllers: [WealthController, AdminController, KycController],
+  providers: [WealthService, AdminService, KycService],
 })
 export class WealthModule {}

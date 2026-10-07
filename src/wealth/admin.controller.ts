@@ -10,9 +10,12 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator';
+import { MfaService } from '../auth/mfa.service';
 import { Roles } from '../auth/roles';
 import { clientIp } from './http';
 import { Account } from './schemas';
+import { pdfResponse } from './wealth.controller';
+import { WealthService } from './wealth.service';
 import {
   CreateBondDto,
   CreateClientDto,
@@ -31,7 +34,11 @@ import { AdminService } from './admin.service';
 
 @Controller()
 export class AdminController {
-  constructor(private readonly admin: AdminService) {}
+  constructor(
+    private readonly admin: AdminService,
+    private readonly wealth: WealthService,
+    private readonly mfa: MfaService,
+  ) {}
 
   @Roles('ADMIN')
   @Get('admin/summary')
@@ -118,6 +125,40 @@ export class AdminController {
     return this.admin.listStocks({ accountId: id, role: 'ADMIN' } as Account, {
       clientId: id,
     });
+  }
+
+  @Roles('ADMIN')
+  @Get('clients/:id/documents')
+  async clientDocuments(@Param('id') id: string) {
+    await this.admin.getClientAccount(id);
+    return this.wealth.listDocuments(id);
+  }
+
+  @Roles('ADMIN')
+  @Get('clients/:id/documents/:slug/pdf')
+  async clientDocumentPdf(
+    @Param('id') id: string,
+    @Param('slug') slug: string,
+  ) {
+    await this.admin.getClientAccount(id);
+    return pdfResponse(await this.wealth.statement(id, slug));
+  }
+
+  @Roles('ADMIN')
+  @Get('clients/:id/requests')
+  async clientRequests(@Param('id') id: string) {
+    await this.admin.getClientAccount(id);
+    return this.wealth.listRequests(id);
+  }
+
+  @Roles('ADMIN')
+  @Post('clients/:id/mfa/reset')
+  resetClientMfa(
+    @CurrentUser() user: Account,
+    @Param('id') id: string,
+    @Req() request: Request,
+  ) {
+    return this.mfa.resetForClient(user.accountId, id, clientIp(request));
   }
 
   @Roles('ADMIN')

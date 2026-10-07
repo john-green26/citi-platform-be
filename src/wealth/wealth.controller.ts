@@ -7,6 +7,7 @@ import {
   Post,
   Query,
   Req,
+  StreamableFile,
 } from '@nestjs/common';
 import {
   IsIn,
@@ -21,6 +22,7 @@ import { CurrentUser } from '../auth/current-user.decorator';
 import { Public } from '../auth/public.decorator';
 import { Roles, roleOf } from '../auth/roles';
 import { readSessionCookie } from '../auth/session-cookie';
+import { clientIp } from './http';
 import { Account } from './schemas';
 import { AdminService } from './admin.service';
 import { WealthService } from './wealth.service';
@@ -69,6 +71,17 @@ class PasswordDto {
   @IsString() confirm!: string;
 }
 
+export function pdfResponse(file: {
+  filename: string;
+  bytes: Buffer;
+}): StreamableFile {
+  return new StreamableFile(file.bytes, {
+    type: 'application/pdf',
+    disposition: `attachment; filename="${file.filename}"`,
+    length: file.bytes.length,
+  });
+}
+
 @Controller()
 export class WealthController {
   constructor(
@@ -93,8 +106,12 @@ export class WealthController {
   }
 
   @Patch('account')
-  updateAccount(@CurrentUser() user: Account, @Body() body: ProfileDto) {
-    return this.wealth.updateAccount(user.accountId, body);
+  updateAccount(
+    @CurrentUser() user: Account,
+    @Body() body: ProfileDto,
+    @Req() request: Request,
+  ) {
+    return this.wealth.updateAccount(user.accountId, body, clientIp(request));
   }
 
   @Get('banking')
@@ -189,6 +206,42 @@ export class WealthController {
     return this.wealth.getDocument(user.accountId, slug);
   }
 
+  @Get('documents/:slug/pdf')
+  async documentPdf(@CurrentUser() user: Account, @Param('slug') slug: string) {
+    return pdfResponse(await this.wealth.statement(user.accountId, slug));
+  }
+
+  @Get('statements/latest')
+  async latestStatement(@CurrentUser() user: Account) {
+    return pdfResponse(
+      await this.wealth.statement(user.accountId, 'statement'),
+    );
+  }
+
+  @Roles('CLIENT')
+  @Get('funding/requests')
+  requests(@CurrentUser() user: Account) {
+    return this.wealth.listRequests(user.accountId);
+  }
+
+  @Roles('CLIENT')
+  @Post('funding/requests')
+  requestFunding() {
+    return this.wealth.requestFunding();
+  }
+
+  @Roles('CLIENT')
+  @Post('allocations/requests')
+  requestAllocation() {
+    return this.wealth.requestAllocation();
+  }
+
+  @Roles('CLIENT')
+  @Post('funding/requests/:reference/cancel')
+  cancelRequest() {
+    return this.wealth.cancelRequest();
+  }
+
   @Get('notifications')
   notifications(@CurrentUser() user: Account) {
     return this.wealth.listNotifications(user.accountId);
@@ -210,6 +263,7 @@ export class WealthController {
       body.password,
       body.confirm,
       readSessionCookie(request.cookies),
+      clientIp(request),
     );
   }
 }

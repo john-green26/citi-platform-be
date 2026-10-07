@@ -71,7 +71,15 @@ function requestPath(request: Request): string {
 
 function isTightAuth(method: string, path: string): boolean {
   if (method !== 'POST') return false;
-  if (path === '/api/auth/login' || path === '/api/security/password') {
+  if (
+    path === '/api/auth/login' ||
+    path === '/api/auth/login/mfa' ||
+    path === '/api/auth/forgot-password' ||
+    path === '/api/auth/reset-password' ||
+    path === '/api/auth/mfa/verify' ||
+    path === '/api/auth/mfa/disable' ||
+    path === '/api/security/password'
+  ) {
     return true;
   }
   return /^\/api\/admins\/[^/]+\/password$/.test(path);
