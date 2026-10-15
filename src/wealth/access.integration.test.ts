@@ -111,7 +111,10 @@ describe('auth and ledger access', () => {
 
   it('keeps health public and everything else signed in', async () => {
     await request(app.getHttpServer()).get('/api/health').expect(200);
-    await request(app.getHttpServer()).get('/api/bootstrap').expect(401);
+    const bootstrap = await request(app.getHttpServer()).get('/api/bootstrap');
+    assert.equal(bootstrap.status, 200);
+    assert.deepEqual(bootstrap.body, { signedIn: false, recognized: false });
+    await request(app.getHttpServer()).get('/api/account').expect(401);
     await request(app.getHttpServer())
       .post('/api/auth/register')
       .send({ email: 'new@example.com', password: CLIENT_PASSWORD })
@@ -488,7 +491,10 @@ describe('auth and ledger access', () => {
       .post('/api/security/password')
       .send({ password: 'Changed-42', confirm: 'Changed-42' })
       .expect(201);
-    await other.get('/api/bootstrap').expect(401);
+    const signedOut = await other.get('/api/bootstrap');
+    assert.equal(signedOut.status, 200);
+    assert.equal(record(signedOut.body, 'signed out').signedIn, false);
+    await other.get('/api/account').expect(401);
     await current.get('/api/bootstrap').expect(200);
   });
 

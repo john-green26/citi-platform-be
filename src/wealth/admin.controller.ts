@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -10,6 +12,7 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator';
+import { MagicLinkService } from '../auth/magic-link.service';
 import { MfaService } from '../auth/mfa.service';
 import { Roles } from '../auth/roles';
 import { clientIp } from './http';
@@ -38,6 +41,7 @@ export class AdminController {
     private readonly admin: AdminService,
     private readonly wealth: WealthService,
     private readonly mfa: MfaService,
+    private readonly magicLinks: MagicLinkService,
   ) {}
 
   @Roles('ADMIN')
@@ -149,6 +153,17 @@ export class AdminController {
   async clientRequests(@Param('id') id: string) {
     await this.admin.getClientAccount(id);
     return this.wealth.listRequests(id);
+  }
+
+  @Roles('ADMIN')
+  @Post('clients/:id/invitation')
+  @HttpCode(HttpStatus.OK)
+  resendInvitation(
+    @CurrentUser() user: Account,
+    @Param('id') id: string,
+    @Req() request: Request,
+  ) {
+    return this.magicLinks.resend(user.accountId, id, clientIp(request));
   }
 
   @Roles('ADMIN')

@@ -2,6 +2,7 @@ import { HttpException, Injectable, NestMiddleware } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
 import { clientIp } from '../wealth/http';
 import { RATE_LIMIT_MESSAGE } from './messages';
+import { isTightAuth } from './tight-auth';
 import {
   RateLimitService,
   authRateLimit,
@@ -67,20 +68,4 @@ function messageOf(error: unknown): string {
 function requestPath(request: Request): string {
   const raw = request.originalUrl || request.path || '';
   return raw.split('?')[0];
-}
-
-function isTightAuth(method: string, path: string): boolean {
-  if (method !== 'POST') return false;
-  if (
-    path === '/api/auth/login' ||
-    path === '/api/auth/login/mfa' ||
-    path === '/api/auth/forgot-password' ||
-    path === '/api/auth/reset-password' ||
-    path === '/api/auth/mfa/verify' ||
-    path === '/api/auth/mfa/disable' ||
-    path === '/api/security/password'
-  ) {
-    return true;
-  }
-  return /^\/api\/admins\/[^/]+\/password$/.test(path);
 }

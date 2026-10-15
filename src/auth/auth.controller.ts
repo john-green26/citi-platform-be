@@ -3,6 +3,8 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Post,
   Req,
@@ -16,16 +18,20 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { randomBytes } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { clientIp } from '../wealth/http';
 import { Account } from '../wealth/schemas';
 import { AuthService } from './auth.service';
 import { CurrentUser } from './current-user.decorator';
 import { EmailChangeService } from './email-change.service';
+import { MagicLinkService } from './magic-link.service';
 import { MfaService } from './mfa.service';
 import { PasswordResetService } from './password-reset.service';
 import { Public } from './public.decorator';
 import {
+  ACCESS_COOKIE,
+  accessCookieOptions,
   clearSessionCookieOptions,
   readSessionCookie,
   SESSION_COOKIE,
@@ -103,6 +109,17 @@ class EmailTokenDto {
   token!: string;
 }
 
+class MagicConsumeDto {
+  @IsString()
+  @MaxLength(256)
+  token!: string;
+}
+
+class MagicRequestDto {
+  @IsEmail()
+  email!: string;
+}
+
 @Controller('auth')
 export class AuthController {
   constructor(
@@ -110,6 +127,7 @@ export class AuthController {
     private readonly resets: PasswordResetService,
     private readonly mfa: MfaService,
     private readonly emailChanges: EmailChangeService,
+    private readonly magicLinks: MagicLinkService,
   ) {}
 
   @Public()
@@ -236,6 +254,30 @@ export class AuthController {
       readSessionCookie(request.cookies),
       clientIp(request),
     );
+  }
+
+  @Public()
+  @Post('magic/consume')
+  @HttpCode(HttpStatus.OK)
+  async consumeMagicLink(
+    @Body() body: MagicConsumeDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    await this.magicLinks.consume(body.token, clientIp(request));
+    response.cookie(
+      ACCESS_COOKIE,
+      randomBytes(32).toString('hex'),
+      accessCookieOptions(),
+    );
+    return { ok: true };
+  }
+
+  @Public()
+  @Post('magic/request')
+  @HttpCode(HttpStatus.OK)
+  requestMagicLink(@Body() body: MagicRequestDto, @Req() request: Request) {
+    return this.magicLinks.request(body.email, clientIp(request));
   }
 
   @Public()

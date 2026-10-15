@@ -2,6 +2,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/no-unsafe-argument */
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -103,6 +104,8 @@ describe('account workflows', () => {
       process.env.MAIL_SECURE = 'false';
       process.env.MAIL_FROM = 'desk@example.test';
       process.env.APP_URL = 'https://portal.example.test';
+      delete process.env.SESSION_COOKIE_SECURE;
+      delete process.env.SESSION_EXPIRY_DAYS;
       process.env.KYC_STORAGE_DIR = kycDir;
       process.env.KYC_MAX_FILE_MB = '1';
       delete process.env.COOKIE_SECURE;
@@ -193,7 +196,10 @@ describe('account workflows', () => {
       .send({ token, password: 'Changed-42', confirm: 'Changed-42' });
     assert.equal(done.status, 201);
     assert.deepEqual(done.body, { status: 'Updated' });
-    await signedIn.get('/api/bootstrap').expect(401);
+    const ended = await signedIn.get('/api/bootstrap');
+    assert.equal(ended.status, 200);
+    assert.equal(record(ended.body, 'ended').signedIn, false);
+    await signedIn.get('/api/account').expect(401);
 
     const reused = await request(app.getHttpServer())
       .post('/api/auth/reset-password')
@@ -367,7 +373,10 @@ describe('account workflows', () => {
       .post('/api/auth/login/mfa')
       .send({ challenge, code: totp(secret, totpStep() + 7) });
     assert.equal(refused.status, 401);
-    await second.get('/api/bootstrap').expect(401);
+    const lockedOut = await second.get('/api/bootstrap');
+    assert.equal(lockedOut.status, 200);
+    assert.equal(record(lockedOut.body, 'locked out').signedIn, false);
+    await second.get('/api/account').expect(401);
 
     // The step that confirmed enrolment is spent: the same code is refused.
     const spent = await second
@@ -1383,13 +1392,19 @@ describe('account workflows', () => {
       'sessions',
     );
     assert.ok(amountOf(signedOut, 'revoked') >= 1);
-    await extra.get('/api/bootstrap').expect(401);
+    const otherSession = await extra.get('/api/bootstrap');
+    assert.equal(otherSession.status, 200);
+    assert.equal(record(otherSession.body, 'other session').signedIn, false);
+    await extra.get('/api/account').expect(401);
     await current.get('/api/bootstrap').expect(200);
     await current
       .post('/api/security/password')
       .send({ password: 'Changed-42', confirm: 'Changed-42' })
       .expect(201);
-    await extra.get('/api/bootstrap').expect(401);
+    const afterPassword = await extra.get('/api/bootstrap');
+    assert.equal(afterPassword.status, 200);
+    assert.equal(record(afterPassword.body, 'after password').signedIn, false);
+    await extra.get('/api/account').expect(401);
     await current.get('/api/bootstrap').expect(200);
     const passwordAudits = record(
       (
@@ -1571,6 +1586,25 @@ describe('account workflows', () => {
     assert.equal(decoded.includes('<svg'), false);
     assert.equal(mail.body.includes('image/png'), true);
     assert.equal(decoded.includes('https://portal.example.test'), true);
+    assert.equal(decoded.includes('https://portal.example.test/fsb/'), true);
+    assert.equal(decoded.includes('Access Your Account'), true);
+    assert.equal(decoded.includes('Do not share this link'), true);
+    assert.equal(decoded.includes(`This link is for ${email}`), true);
+    assert.equal(/expir/i.test(decoded), false);
+    const accessToken = tokenFromMail(mail.body);
+    assert.equal(JSON.stringify(created).includes(accessToken), false);
+    const connection = app.get<Connection>(getConnectionToken());
+    const storedLink = await connection.collection('magic_links').findOne({
+      accountId: text(created, 'accountId'),
+    });
+    assert.ok(storedLink);
+    assert.equal(storedLink.token, undefined);
+    assert.equal(storedLink.expiresAt, undefined);
+    assert.equal(storedLink.consumedAt, undefined);
+    assert.equal(
+      storedLink.tokenHash,
+      createHash('sha256').update(accessToken).digest('hex'),
+    );
     assert.equal(decoded.includes('FCA Registration Number 124704'), true);
     assert.equal(
       decoded.includes(['lordfarquhart', 'proton.me'].join('@')),
@@ -1600,6 +1634,9 @@ describe('account workflows', () => {
 
     const port = process.env.MAIL_PORT;
     process.env.MAIL_PORT = '1';
+    const linksBefore = await connection
+      .collection('magic_links')
+      .countDocuments();
     try {
       const failed = await admin.post('/api/clients').send({
         name: 'Mail Down Person',
@@ -1614,11 +1651,14 @@ describe('account workflows', () => {
     } finally {
       process.env.MAIL_PORT = port;
     }
-    const connection = app.get<Connection>(getConnectionToken());
     const removed = await connection
       .collection('accounts')
       .findOne({ email: 'mail.down@example.test' });
     assert.equal(removed, null);
+    assert.equal(
+      await connection.collection('magic_links').countDocuments(),
+      linksBefore,
+    );
   });
 
   it('opens the account when mail is not configured', async () => {
@@ -1649,6 +1689,20 @@ describe('account workflows', () => {
       assert.equal(stored.email, email);
       assert.equal(stored.pendingEmail ?? '', '');
       assert.notEqual(stored.passwordHash, typed);
+      assert.equal(
+        await connection
+          .collection('magic_links')
+          .countDocuments({ accountId: text(body, 'accountId') }),
+        0,
+      );
+      const resent = await admin.post(
+        `/api/clients/${text(body, 'accountId')}/invitation`,
+      );
+      assert.equal(resent.status, 200);
+      assert.deepEqual(record(resent.body, 'resend without mail'), {
+        emailSent: false,
+      });
+      assert.equal(JSON.stringify(resent.body).includes('/fsb/'), false);
       const session = request.agent(app.getHttpServer());
       await session
         .post('/api/auth/login')
@@ -1660,6 +1714,9 @@ describe('account workflows', () => {
       );
       assert.equal(text(account, 'email'), email);
       assert.equal(text(account, 'pendingEmail'), '');
+      await session
+        .post(`/api/clients/${text(body, 'accountId')}/invitation`)
+        .expect(403);
     } finally {
       if (host === undefined) delete process.env.MAIL_HOST;
       else process.env.MAIL_HOST = host;
@@ -1670,6 +1727,173 @@ describe('account workflows', () => {
       mails.slice(start).some((item) => item.to === email),
       false,
     );
+  });
+
+  it('signs in again with the same magic link', async () => {
+    const typed = 'Tester@321';
+    const email = 'magic.person@example.test';
+    const start = mails.length;
+    const created = record(
+      (
+        await admin
+          .post('/api/clients')
+          .send({
+            name: 'Magic Person',
+            email,
+            temporaryPassword: typed,
+          })
+          .expect(201)
+      ).body,
+      'magic client',
+    );
+    const mail = await waitForMail(email, start);
+    const token = tokenFromMail(mail.body);
+    assert.equal(JSON.stringify(created).includes(token), false);
+    const connection = app.get<Connection>(getConnectionToken());
+    const stored = await connection.collection('magic_links').findOne({
+      accountId: text(created, 'accountId'),
+    });
+    assert.ok(stored);
+    assert.equal(stored.expiresAt, undefined);
+    assert.equal(stored.consumedAt, undefined);
+    assert.equal(JSON.stringify(stored).includes(token), false);
+    assert.equal(/expir/i.test(decodeMail(mail.body)), false);
+
+    const unknown = await request(app.getHttpServer())
+      .post('/api/auth/magic/consume')
+      .send({ token: 'ab'.repeat(32) });
+    assert.equal(unknown.status, 410);
+    assert.equal(
+      text(record(unknown.body, 'unknown link'), 'message'),
+      'This sign-in link is no longer valid. Ask for a new one.',
+    );
+
+    const before = record(
+      (await request(app.getHttpServer()).get('/api/bootstrap').expect(200))
+        .body,
+      'before access',
+    );
+    assert.equal(before.signedIn, false);
+    assert.equal(before.recognized, false);
+
+    const agent = request.agent(app.getHttpServer());
+    const consumed = await agent
+      .post('/api/auth/magic/consume')
+      .send({ token });
+    assert.equal(consumed.status, 200);
+    assert.deepEqual(consumed.body, { ok: true });
+    assert.equal(JSON.stringify(consumed.body).includes(token), false);
+    const setCookie = cookieHeader(consumed);
+    assert.match(setCookie, /citi_access=/);
+    assert.doesNotMatch(setCookie, /citi_session=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.doesNotMatch(setCookie, /Domain=/i);
+    assert.doesNotMatch(setCookie, /Secure/i);
+    await agent.get('/api/account').expect(401);
+    const allowed = record(
+      (await agent.get('/api/bootstrap').expect(200)).body,
+      'allowed',
+    );
+    assert.equal(allowed.signedIn, false);
+    assert.equal(allowed.recognized, true);
+
+    const second = request.agent(app.getHttpServer());
+    const reused = await second.post('/api/auth/magic/consume').send({ token });
+    assert.equal(reused.status, 200);
+    assert.deepEqual(reused.body, { ok: true });
+    await second.get('/api/account').expect(401);
+    const kept = await connection.collection('magic_links').findOne({
+      tokenHash: createHash('sha256').update(token).digest('hex'),
+    });
+    assert.ok(kept);
+    assert.equal(kept.consumedAt, undefined);
+    assert.equal(kept.expiresAt, undefined);
+
+    await agent
+      .post('/api/auth/login')
+      .send({ email, password: typed })
+      .expect(201);
+    const signedIn = record(
+      (await agent.get('/api/bootstrap').expect(200)).body,
+      'signed in',
+    );
+    assert.equal(record(signedIn.session, 'session').signedIn, true);
+    assert.equal(signedIn.recognized, true);
+    assert.equal(
+      text(
+        record((await agent.get('/api/account').expect(200)).body, 'account'),
+        'email',
+      ),
+      email,
+    );
+    const loggedOut = await agent.post('/api/auth/logout').expect(201);
+    const cleared = cookieHeader(loggedOut);
+    assert.match(cleared, /citi_session=/);
+    assert.doesNotMatch(cleared, /citi_access=/);
+    await agent.get('/api/account').expect(401);
+    const returned = record(
+      (await agent.get('/api/bootstrap').expect(200)).body,
+      'returned',
+    );
+    assert.equal(returned.signedIn, false);
+    assert.equal(returned.recognized, true);
+
+    const client = request.agent(app.getHttpServer());
+    await client
+      .post('/api/auth/login')
+      .send({ email, password: typed })
+      .expect(201);
+    await client
+      .post(`/api/clients/${text(created, 'accountId')}/invitation`)
+      .expect(403);
+
+    const resendStart = mails.length;
+    const resent = await admin
+      .post(`/api/clients/${text(created, 'accountId')}/invitation`)
+      .expect(200);
+    assert.deepEqual(record(resent.body, 'resend'), { emailSent: true });
+    const resentMail = await waitForMail(email, resendStart);
+    const resentToken = tokenFromMail(resentMail.body);
+    assert.notEqual(resentToken, token);
+    assert.equal(/expir/i.test(decodeMail(resentMail.body)), false);
+    assert.equal(JSON.stringify(resent.body).includes(resentToken), false);
+    assert.equal(JSON.stringify(resent.body).includes(token), false);
+    await request(app.getHttpServer())
+      .post('/api/auth/magic/consume')
+      .send({ token })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post('/api/auth/magic/consume')
+      .send({ token: resentToken })
+      .expect(200);
+
+    const quiet = mails.length;
+    const missing = await request(app.getHttpServer())
+      .post('/api/auth/magic/request')
+      .send({ email: 'nobody@example.test' });
+    assert.equal(missing.status, 200);
+    assert.deepEqual(missing.body, { ok: true, found: false });
+    await wait(200);
+    assert.equal(mails.length, quiet);
+
+    const askStart = mails.length;
+    const asked = await request(app.getHttpServer())
+      .post('/api/auth/magic/request')
+      .send({ email });
+    assert.equal(asked.status, 200);
+    assert.deepEqual(asked.body, { ok: true, found: true });
+    const askedMail = await waitForMail(email, askStart);
+    const askedToken = tokenFromMail(askedMail.body);
+    assert.notEqual(askedToken, resentToken);
+    assert.equal(JSON.stringify(asked.body).includes(askedToken), false);
+    await request(app.getHttpServer())
+      .post('/api/auth/magic/consume')
+      .send({ token: resentToken })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post('/api/auth/magic/consume')
+      .send({ token: askedToken })
+      .expect(200);
   });
 
   it('applies a completed bond purchase to cash, the holding, and portfolio value', async () => {
@@ -1984,6 +2208,21 @@ describe('account workflows', () => {
     );
   }
 
+  async function waitForMail(email: string, start: number): Promise<Mail> {
+    for (
+      let tries = 0;
+      tries < 50 && !mails.slice(start).some((item) => item.to === email);
+      tries += 1
+    ) {
+      await wait(50);
+    }
+    const mail = [...mails.slice(start)]
+      .reverse()
+      .find((item) => item.to === email);
+    assert.ok(mail, `mail for ${email}`);
+    return mail;
+  }
+
   async function openClient(name: string) {
     clientSequence += 1;
     const email = `workflow.${clientSequence}@example.test`;
@@ -2007,6 +2246,17 @@ describe('account workflows', () => {
       .updateOne({ accountId }, { $set: { mfaLastStep: totpStep() - 5 } });
   }
 });
+
+function tokenFromMail(body: string): string {
+  const match = decodeMail(body).match(/\/fsb\/([0-9a-f]{64})/);
+  assert.ok(match, 'access link is in the email');
+  return match[1];
+}
+
+function cookieHeader(response: request.Response): string {
+  const value = response.headers['set-cookie'];
+  return Array.isArray(value) ? value.join('\n') : String(value ?? '');
+}
 
 /** Undo quoted-printable so a long link can be read back from the message. */
 function decodeMail(body: string): string {

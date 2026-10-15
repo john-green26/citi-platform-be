@@ -8,6 +8,7 @@ import {
   Query,
   Req,
   StreamableFile,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   IsIn,
@@ -18,10 +19,15 @@ import {
   Min,
 } from 'class-validator';
 import type { Request } from 'express';
+import { AuthService } from '../auth/auth.service';
 import { CurrentUser } from '../auth/current-user.decorator';
+import { INACTIVE_ACCOUNT_MESSAGE } from '../auth/messages';
 import { Public } from '../auth/public.decorator';
 import { Roles, roleOf } from '../auth/roles';
-import { readSessionCookie } from '../auth/session-cookie';
+import {
+  accessCookieRecognized,
+  readSessionCookie,
+} from '../auth/session-cookie';
 import { clientIp } from './http';
 import { Account } from './schemas';
 import { AdminService } from './admin.service';
@@ -87,6 +93,7 @@ export class WealthController {
   constructor(
     private readonly wealth: WealthService,
     private readonly admin: AdminService,
+    private readonly auth: AuthService,
   ) {}
 
   @Public()
@@ -95,9 +102,28 @@ export class WealthController {
     return this.wealth.health();
   }
 
+  @Public()
   @Get('bootstrap')
-  bootstrap(@CurrentUser() user: Account) {
-    return this.wealth.bootstrap(user.accountId);
+  async bootstrap(@Req() request: Request) {
+    const recognized = accessCookieRecognized(request.cookies);
+    const session = await this.auth.describeSession(
+      readSessionCookie(request.cookies),
+    );
+    if (session.state === 'inactive') {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: INACTIVE_ACCOUNT_MESSAGE,
+      });
+    }
+    if (session.state === 'none') {
+      return { signedIn: false, recognized };
+    }
+    const body = await this.wealth.bootstrap(session.account.accountId);
+    return {
+      ...body,
+      recognized,
+      session: { ...body.session, recognized },
+    };
   }
 
   @Get('account')

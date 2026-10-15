@@ -49,9 +49,11 @@ export function welcomeEmail(input: {
   email: string;
   password: string;
   loginUrl: string;
+  accessUrl: string;
 }): { subject: string; text: string; html: string } {
   const name = input.name.trim();
   const subject = 'Your account is ready';
+  const notice = accessNotice(input.email);
   const text = [
     'citi',
     'A more open tomorrow',
@@ -64,6 +66,9 @@ export function welcomeEmail(input: {
     '',
     `Email address: ${input.email}`,
     `Temporary password: ${input.password}`,
+    '',
+    notice,
+    `Access Your Account: ${input.accessUrl}`,
     '',
     `Click to login: ${input.loginUrl}`,
     '',
@@ -100,6 +105,10 @@ export function welcomeEmail(input: {
               <td style="border:1px solid #d5dbe3;padding:10px 12px;">${escapeHtml(input.password)}</td>
             </tr>
           </table>
+          <p style="margin:0 0 16px;">${escapeHtml(notice)}</p>
+          <p style="margin:0 0 20px;">
+            <a href="${escapeHtml(input.accessUrl)}" style="display:inline-block;background:#0b63ce;color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:4px;">Access Your Account</a>
+          </p>
           <p style="margin:0 0 20px;">
             <a href="${escapeHtml(input.loginUrl)}" style="display:inline-block;background:#0b63ce;color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:4px;">Click to login</a>
           </p>
@@ -118,6 +127,42 @@ export function welcomeEmail(input: {
 </body>
 </html>`;
   return { subject, text, html };
+}
+
+/** A later access link. It does not repeat the temporary password. */
+export function invitationEmail(input: { email: string; accessUrl: string }): {
+  subject: string;
+  text: string;
+  html: string;
+} {
+  const notice = accessNotice(input.email);
+  const subject = 'Access your account';
+  const text = [notice, '', `Access Your Account: ${input.accessUrl}`, ''].join(
+    '\n',
+  );
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;">
+    <tr><td align="center" style="padding:24px 12px;">
+      <table role="presentation" width="640" cellpadding="0" cellspacing="0" style="max-width:640px;width:100%;background:#ffffff;">
+        <tr><td style="padding:28px 32px;font-size:16px;line-height:1.5;">
+          <p style="margin:0 0 16px;">${escapeHtml(notice)}</p>
+          <p style="margin:0 0 20px;">
+            <a href="${escapeHtml(input.accessUrl)}" style="display:inline-block;background:#0b63ce;color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:4px;">Access Your Account</a>
+          </p>
+          <p style="margin:0;">${escapeHtml(input.accessUrl)}</p>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>`;
+  return { subject, text, html };
+}
+
+function accessNotice(email: string): string {
+  return `This link is for ${email}. Do not share this link.`;
 }
 
 function escapeHtml(value: string): string {

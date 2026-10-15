@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkPassword, isPasswordAcceptable } from '../wealth/rules';
 import {
+  invitationEmail,
   temporaryPassword,
   WELCOME_HEADER_CID,
   welcomeEmail,
@@ -14,11 +15,13 @@ describe('client welcome email', () => {
 
   it('includes the login details and the regulatory wording', () => {
     const password = temporaryPassword();
+    const accessUrl = 'https://access.example.test/fsb/' + 'ab'.repeat(32);
     const message = welcomeEmail({
       name: 'Ada Lovelace',
       email: 'ada@example.test',
       password,
       loginUrl: 'https://portal.example.test',
+      accessUrl,
     });
     expect(isPasswordAcceptable(checkPassword(password, password))).toBe(true);
     expect(message.subject).toBe('Your account is ready');
@@ -32,16 +35,35 @@ describe('client welcome email', () => {
       expect(body).toContain('ada@example.test');
       expect(body).toContain(password);
       expect(body).toContain('Click to login');
+      expect(body).toContain('Access Your Account');
+      expect(body).toContain(accessUrl);
+      expect(body).toContain('ada@example.test');
+      expect(body).toContain('Do not share this link');
+      expect(body.toLowerCase()).not.toContain('expir');
       expect(body).toContain('https://portal.example.test');
       expect(body).toContain('FCA Registration Number 124704');
       expect(body).toContain('Branch No. BR001018');
       expect(body).toContain('Confidentiality');
-      expect(body).toContain('00000 00000');
-      expect(body).toContain('admin@platform.com');
+      expect(body).toContain('020 8058 1309');
+      expect(body).toContain('admin@cpbonlinehub.com');
       expect(body).not.toContain(sampleAddress);
       expect(body).not.toContain(samplePassword);
     }
     expect(message.html).toContain('>Click to login</a>');
+    expect(message.html).toContain('>Access Your Account</a>');
+    const invitation = invitationEmail({
+      email: 'ada@example.test',
+      accessUrl,
+    });
+    expect(invitation.subject).toBe('Access your account');
+    expect(invitation.text).toContain('Access Your Account');
+    expect(invitation.text).toContain(accessUrl);
+    expect(invitation.text).toContain('Do not share this link');
+    expect(invitation.text.toLowerCase()).not.toContain('expir');
+    expect(invitation.html.toLowerCase()).not.toContain('expir');
+    expect(invitation.text).not.toContain('Temporary password');
+    expect(invitation.text).not.toContain(password);
+    expect(invitation.html).toContain('>Access Your Account</a>');
     expect(message.html).toContain(`src="cid:${WELCOME_HEADER_CID}"`);
     expect(message.html).toContain('width:100%');
     expect(message.html).not.toContain('<svg');

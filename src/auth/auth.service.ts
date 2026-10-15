@@ -12,7 +12,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import bcrypt from 'bcryptjs';
 import { isEmail } from 'class-validator';
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 import { Connection, Model } from 'mongoose';
 import { checkPassword, isPasswordAcceptable } from '../wealth/rules';
 import { productMask, PRODUCTS } from '../wealth/figures';
@@ -31,17 +31,13 @@ import {
 import { LoginThrottle } from './login-throttle';
 import { INACTIVE_ACCOUNT_MESSAGE } from './messages';
 import { AdminNotifyService } from './admin-notify.service';
+import { MagicLinkService } from './magic-link.service';
 import { MailService } from './mail.service';
 import { resetLinkBase } from './password-reset';
 import { RateLimitService } from './rate-limit.service';
-import {
-  WELCOME_HEADER_CID,
-  WELCOME_SEND_FAILED,
-  welcomeEmail,
-  welcomeHeaderBytes,
-} from './welcome-email';
+import { WELCOME_SEND_FAILED } from './welcome-email';
 import { roleOf, type Role } from './roles';
-import { SESSION_TTL_MS } from './session-cookie';
+import { newSessionRecord } from './session-cookie';
 
 const BCRYPT_ROUNDS = 12;
 const DEFAULT_ADMIN_EMAIL = 'admin@platform.com';
@@ -90,6 +86,7 @@ export class AuthService implements OnModuleInit {
     @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
     private readonly alerts: AdminNotifyService,
     private readonly mail: MailService,
+    private readonly magicLinks: MagicLinkService,
   ) {
     this.throttle = new LoginThrottle(this.rates);
   }
@@ -228,34 +225,20 @@ export class AuthService implements OnModuleInit {
     if (!this.mail.isConfigured()) {
       return { ...opened, emailSent: false };
     }
-    const message = welcomeEmail({
-      name: opened.displayName,
-      email: opened.email,
-      password,
-      loginUrl: resetLinkBase(
-        this.config.get<string>('APP_URL'),
-        this.config.get<string>('CORS_ORIGIN'),
-      ),
-    });
     try {
-      await this.mail.send({
-        to: opened.email,
-        ...message,
-        attachments: [
-          {
-            filename: 'client-welcome-header.png',
-            content: welcomeHeaderBytes(),
-            cid: WELCOME_HEADER_CID,
-            contentType: 'image/png',
-          },
-        ],
+      await this.magicLinks.sendWelcome({
+        accountId: opened.accountId,
+        name: opened.displayName,
+        email: opened.email,
+        password,
+        loginUrl: resetLinkBase(
+          this.config.get<string>('APP_URL'),
+          this.config.get<string>('CORS_ORIGIN'),
+        ),
+        ip: input.ip,
       });
-    } catch (error) {
+    } catch {
       await this.deleteOpenedAccount(opened.accountId);
-      const detail = error instanceof Error ? error.message : 'send error';
-      console.error(
-        `Welcome email failed: ${detail.split(password).join('[redacted]')}`,
-      );
       throw new BadGatewayException(WELCOME_SEND_FAILED);
     }
     await this.audits.create({
@@ -380,6 +363,31 @@ export class AuthService implements OnModuleInit {
 
   async logout(token: string | undefined): Promise<void> {
     if (token) await this.sessions.deleteOne({ token });
+  }
+
+  /**
+   * Reads the session cookie without requiring one. A missing or revoked
+   * session is signed out. An inactive account stays distinct from that.
+   */
+  async describeSession(
+    token: string | undefined,
+  ): Promise<
+    | { state: 'none' }
+    | { state: 'inactive' }
+    | { state: 'active'; account: Account }
+  > {
+    if (!token) return { state: 'none' };
+    const session = await this.sessions
+      .findOne({ token, expiresAt: { $gt: new Date() } })
+      .lean();
+    if (!session) return { state: 'none' };
+    const account = await this.accounts
+      .findOne({ accountId: session.accountId })
+      .lean();
+    if (!account) return { state: 'none' };
+    if (account.status !== 'Active') return { state: 'inactive' };
+    if (session.revokedAt) return { state: 'none' };
+    return { state: 'active', account };
   }
 
   /** An administrator sets another administrator's password. No email reset. */
@@ -590,16 +598,13 @@ export class AuthService implements OnModuleInit {
     await this.investments.deleteMany({ accountId });
     await this.documents.deleteMany({ accountId });
     await this.audits.deleteMany({ entityId: accountId });
+    await this.magicLinks.removeForAccount(accountId);
   }
 
   private async openSession(accountId: string): Promise<string> {
-    const token = randomBytes(32).toString('hex');
-    await this.sessions.create({
-      token,
-      accountId,
-      expiresAt: new Date(Date.now() + SESSION_TTL_MS),
-    });
-    return token;
+    const record = newSessionRecord(accountId);
+    await this.sessions.create(record);
+    return record.token;
   }
 }
 

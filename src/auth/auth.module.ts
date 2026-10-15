@@ -18,6 +18,8 @@ import {
   MfaChallengeSchema,
   Notification,
   NotificationSchema,
+  MagicLink,
+  MagicLinkSchema,
   PasswordReset,
   PasswordResetSchema,
   Session,
@@ -28,6 +30,7 @@ import { AuthController } from './auth.controller';
 import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
 import { EmailChangeService } from './email-change.service';
+import { MagicLinkService } from './magic-link.service';
 import { MailService } from './mail.service';
 import { MfaService } from './mfa.service';
 import { PasswordResetService } from './password-reset.service';
@@ -44,6 +47,7 @@ import { RateLimitModule } from './rate-limit.module';
       { name: AccountDocumentRecord.name, schema: AccountDocumentSchema },
       { name: AuditLog.name, schema: AuditLogSchema },
       { name: PasswordReset.name, schema: PasswordResetSchema },
+      { name: MagicLink.name, schema: MagicLinkSchema },
       { name: MfaChallenge.name, schema: MfaChallengeSchema },
       { name: EmailChange.name, schema: EmailChangeSchema },
       { name: Notification.name, schema: NotificationSchema },
@@ -52,6 +56,7 @@ import { RateLimitModule } from './rate-limit.module';
   controllers: [AuthController],
   providers: [
     AuthService,
+    MagicLinkService,
     MailService,
     MfaService,
     PasswordResetService,
@@ -61,6 +66,7 @@ import { RateLimitModule } from './rate-limit.module';
   ],
   exports: [
     AuthService,
+    MagicLinkService,
     MfaService,
     MailService,
     EmailChangeService,

@@ -175,6 +175,28 @@ export type PasswordResetDocument = HydratedDocument<PasswordReset>;
 export const PasswordResetSchema = SchemaFactory.createForClass(PasswordReset);
 PasswordResetSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
+/**
+ * One emailed access link. The raw token exists only in that email.
+ * It has no expiry and is not spent on use. It lasts while the account does.
+ */
+@Schema({ collection: 'magic_links', timestamps: true })
+export class MagicLink {
+  @Prop({ required: true, unique: true })
+  tokenHash!: string;
+
+  @Prop({ required: true, index: true })
+  accountId!: string;
+
+  @Prop({ required: true, default: 'invitation' })
+  kind!: string;
+
+  @Prop({ default: '' })
+  requestIp!: string;
+}
+
+export type MagicLinkDocument = HydratedDocument<MagicLink>;
+export const MagicLinkSchema = SchemaFactory.createForClass(MagicLink);
+
 /** Confirms a new login email. The raw token is only ever in the email. */
 @Schema({ collection: 'email_changes', timestamps: true })
 export class EmailChange {
